@@ -590,7 +590,11 @@ static bool lex_chunked(
                 return;
             }
             lock.unlock();
+#if defined(__x86_64__) || defined(_M_X64)
             for (int k = 0; k < 40; ++k) __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            for (int k = 0; k < 40; ++k) asm volatile("yield");
+#endif
             lock.lock();
         }
     };
