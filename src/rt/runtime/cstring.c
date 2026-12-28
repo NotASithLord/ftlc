@@ -1743,16 +1743,16 @@ __attribute__((cold, noinline)) void __ftl_ubsan(long how, const char* site, lon
                     kind == 23 ? "load of" : kind == 24 ? "store to" : "member access within", a);
       __ftl_ubsan_str(&o, ty);
       o += snprintf(o, 120, "', which requires %ld byte alignment\n0x%012lx: note: pointer points here\n", b, a);
-      unsigned long lo = (unsigned long)a - 4, page = (unsigned long)a & ~4095UL;
+      unsigned long lo = (unsigned long)a - 4, ps = (unsigned long)__ftl_page_size(), page = (unsigned long)a & ~(ps - 1);
 #ifdef __FTL_NR_mincore
       unsigned char mv;
-      if (__builtin_syscall(__FTL_NR_mincore, (long)page, 4096, (long)&mv) == -12) {
+      if (__builtin_syscall(__FTL_NR_mincore, (long)page, (long)ps, (long)&mv) == -12) {
         o += snprintf(o, 40, "<memory cannot be printed>");
         break;
       }
 #endif
       for (unsigned long q = lo; q != lo + 32; ++q) {
-        if (q < page || q >= page + 4096) break;
+        if (q < page || q >= page + ps) break;
         if (q % 8 == 0) *o++ = ' ';
         o += snprintf(o, 8, " %02x", *(const unsigned char*)q);
       }

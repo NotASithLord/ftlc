@@ -9,12 +9,13 @@ using namespace IR;
 
 namespace {
 
-constexpr u64 image_base = 0x400000;
+constexpr u64 default_image_base = 0x400000;
 constexpr u32 elf_headers_size = 64 + 4 * 56;
-constexpr usize text_offset = target_os_windows ? os_info.max_page : (elf_headers_size + 15) & ~usize(15);
+constexpr u32 elf_ext_headers_size = 64 + 7 * 56 + 32;
 constexpr u64 page = os_info.max_page;
 
 struct SymbolData {
+    u64 image_base;
     usize text_off, data_off, data_size, bss_end;
     u64 data_addr;
     usize ro_off, ro_size;
@@ -51,7 +52,7 @@ struct SymbolData {
     };
     Vec<Sym> syms;
     for (usize k = 0; k < fs.size(); ++k) {
-        u64 addr = image_base + text_off + fs[k].first;
+        u64 addr = sd.image_base + text_off + fs[k].first;
         u64 size = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
         syms.push_back({fs[k].second->name, 2, ShText, addr, size});
     }
@@ -86,7 +87,7 @@ struct SymbolData {
     usize str_off = base + tail.size();
     put(strtab.data(), strtab.size());
     Vec<Pair<const char*, String>> dwarf;
-    if (img.debug) dwarf = dwarf_sections(img, image_base + text_off, m, *sd.glob_addr);
+    if (img.debug) dwarf = dwarf_sections(img, sd.image_base + text_off, m, *sd.glob_addr);
     Vec<usize> dwarf_off;
     for (auto& [name, bytes] : dwarf) {
         dwarf_off.push_back(base + tail.size());
@@ -113,7 +114,7 @@ struct SymbolData {
         put_v(name, type, flags, addr, off, size, link, info, align, entsize);
     };
     sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    sh(n_text, 1, 6, image_base + text_off, text_off, img.code_size, 0, 0, img.code_align, 0);
+    sh(n_text, 1, 6, sd.image_base + text_off, text_off, img.code_size, 0, 0, img.code_align, 0);
     sh(n_data, 1, 3, sd.data_addr, sd.data_off, sd.data_size, 0, 0, 8, 0);
     sh(n_bss, 8, 3, sd.data_addr + sd.data_size, sd.data_off + sd.data_size, sd.bss_end - sd.data_size, 0, 0, 8,
        0);
@@ -135,9 +136,13 @@ struct SymbolData {
 #endif
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    const u64 image_base = img.pie ? 0 : default_image_base;
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
+    const u32 hdr_bytes = (img.pie || has_prop) && !target_os_windows ? elf_ext_headers_size : elf_headers_size;
+    const usize base_text_off = target_os_windows ? os_info.max_page : (hdr_bytes + 15) & ~usize(15);
     usize text_off = img.code_align > 16 && !target_os_windows
-        ? (elf_headers_size + img.code_align - 1) & ~usize(img.code_align - 1)
-        : text_offset;
+        ? (hdr_bytes + img.code_align - 1) & ~usize(img.code_align - 1)
+        : base_text_off;
     usize text_end = text_off + img.code_size;
     auto next_segment = [](u64 prev_end, usize off) {
         return ((prev_end + page - 1) & ~u64(page - 1)) + (target_os_windows ? 0 : off & (page - 1));
@@ -172,10 +177,28 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             }
         }
     }
-    Vec<u8> ro_glob(m.globals.size(), 0);
-    for (usize i = 0; i < m.globals.size(); ++i)
-        ro_glob[i] = m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls;
-    for (i32 g : m.const_pool) ro_glob[g] = 1;
+    Vec<u8> ro_glob(m.globals.size(), 0), relro_glob(m.globals.size(), 0);
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        bool ro_cand = m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls;
+        if (ro_cand && img.pie && !m.globals[i].relocs.empty()) relro_glob[i] = 1;
+        else ro_glob[i] = ro_cand;
+    }
+    for (i32 g : m.const_pool) ro_glob[g] = 1, relro_glob[g] = 0;
+    usize pie_ptr_count = 0;
+    if (img.pie && img.pie_relocs >= 0) {
+        pie_ptr_count = 1; // tcb[0]
+        for (usize i = 0; i < m.globals.size(); ++i) {
+            const auto& g = m.globals[i];
+            if (g.zero || !glob_live[i]) continue;
+            pie_ptr_count += g.relocs.size();
+            if (g.tls) pie_ptr_count += g.relocs.size();
+            if (g.name == "__ftl_tls_info" && g.size == 40) pie_ptr_count += 2;
+        }
+        usize table_bytes = (4 + pie_ptr_count) * 8;
+        m.globals[img.pie_relocs].size = u32(table_bytes);
+        m.globals[img.pie_relocs].data.assign(table_bytes, 0);
+        ro_glob[img.pie_relocs] = 1;
+    }
     Vec<u8> ro, data;
     {
         usize ro_bytes = 0, bytes = 64 + 64 + 64;
@@ -199,16 +222,30 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         ro.insert(ro.end(), m.strings[i].begin(), m.strings[i].end());
         ro.push_back(0);
     }
-    for (bool read_only : {true, false}) {
-        if (!read_only) {
-            data_off = (ro_off + ro.size() + 15) & ~usize(15);
-            data_addr = next_segment(ro_addr + ro.size(), data_off);
+    u64 relro_page_start = 0, relro_page_len = 0, relro_seg_size = 0;
+    usize ro_size = 0;
+    bool has_any_relro = img.pie && any_of(relro_glob, [](u8 x) { return x != 0; });
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            ro_size = ro.size();
+            data_off = has_any_relro ? ((ro_off + ro_size + page - 1) & ~usize(page - 1))
+                                     : ((ro_off + ro_size + 15) & ~usize(15));
+            data_addr = next_segment(ro_addr + ro_size, data_off);
         }
-        Vec<u8>& buf = read_only ? ro : data;
-        u64 base = read_only ? ro_addr : data_addr;
+        if (pass == 2 && img.pie && !data.empty()) {
+            relro_page_start = data_addr;
+            u64 relro_page_end = (data_addr + data.size() + page - 1) & ~(page - 1);
+            relro_page_len = relro_page_end - relro_page_start;
+            relro_seg_size = relro_page_len;
+            data.resize(usize(relro_seg_size), 0);
+        }
+        Vec<u8>& buf = pass == 0 ? ro : data;
+        u64 base = pass == 0 ? ro_addr : data_addr;
         for (usize i = 0; i < m.globals.size(); ++i) {
             auto& g = m.globals[i];
-            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || ro_glob[i] != read_only) continue;
+            if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb) continue;
+            int want = ro_glob[i] ? 0 : relro_glob[i] ? 1 : 2;
+            if (want != pass) continue;
             while ((base + buf.size()) % g.align) buf.push_back(0);
             glob_addr[i] = base + buf.size();
             buf.insert(buf.end(), g.data.begin(), g.data.end());
@@ -255,6 +292,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             glob_addr[i] = data_addr + bss;
             bss += g.size;
         }
+    Vec<u64> pie_ptrs;
+    if (img.pie && img.pie_relocs >= 0) {
+        pie_ptrs.reserve(pie_ptr_count);
+        pie_ptrs.push_back(tcb_addr);
+    }
     for (usize i = 0; i < m.globals.size(); ++i) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
@@ -262,6 +304,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             u64 v = (r.global_index >= 0 ? glob_addr[r.global_index] : str_addr[r.string_index])
                 + u64(r.addend);
             std::memcpy(image_at(glob_addr[i]) + r.offset, &v, 8);
+            if (img.pie && img.pie_relocs >= 0) {
+                pie_ptrs.push_back(glob_addr[i] + r.offset);
+                if (g.tls) pie_ptrs.push_back(glob_addr[i] + r.offset + 64 + tls_init);
+            }
         }
     }
     if (tls_init)
@@ -270,8 +316,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (glob_live[i] && !m.globals[i].zero && m.globals[i].name == "__ftl_tls_info" && m.globals[i].size == 40) {
             u64 info[5] = {tls_image, tls_size, tcb_addr, tls_align, tls_init};
             std::memcpy(image_at(glob_addr[i]), info, 40);
+            if (img.pie && img.pie_relocs >= 0) {
+                pie_ptrs.push_back(glob_addr[i]);
+                pie_ptrs.push_back(glob_addr[i] + 16);
+            }
             break;
         }
+    if (img.pie && img.pie_relocs >= 0) {
+        u8* dst = image_at(glob_addr[img.pie_relocs]);
+        u64 hdr[4] = {u64(text_off), relro_page_start, relro_page_len, u64(pie_ptrs.size())};
+        std::memcpy(dst, hdr, 32);
+        if (!pie_ptrs.empty()) std::memcpy(dst + 32, pie_ptrs.data(), pie_ptrs.size() * 8);
+    }
     static_assert(std::endian::native == std::endian::little, "patch32 stores the word's host bytes");
     auto patch32 = [&](u32 at, u32 v) { std::memcpy(img.code + at, &v, 4); };
     auto patch_or = [&](u32 at, u32 bits) {
@@ -306,7 +362,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64AdrPage21:
             case RelocKind::A64Lo12: {
                 if constexpr (arch_info.arch != Arch::A64) break;
-                u64 addr = glob_addr[r.index] + u64(r.addend);
+                u64 addr = (r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
                 if (r.kind == RelocKind::A64AdrPage21) {
                     i64 pages = i64(addr >> 12) - i64((image_base + text_off + r.at) >> 12);
                     if (pages >= i64{1} << 20 || pages < -(i64{1} << 20)) fatal("data segment too far for adrp");
@@ -372,31 +428,43 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                     glob_addr, debug);
 #else
     bool syms = img.debug || img.symbols || debug_env().syms != nullptr;
+    const bool has_relro = img.pie && relro_seg_size > 0;
+    const u16 phnum = u16(4 + (has_relro ? 1 : 0) + (has_prop ? 2 : 0));
     Vec<u8> out(text_off, 0), tail;
     auto put = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
     const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
     std::memcpy(out.data(), ident, 16);
-    put(16, u16{2}, u16{arch_info.elf_machine}, u32{1}, u64{image_base + text_off}, u64{64});
-    put(52, u16{64}, u16{56}, u16{4});
-    constexpr u32 pt_load = 1, pt_gnu_stack = 0x6474e551, pf_x = 1, pf_w = 2, pf_r = 4;
+    put(16, u16(img.pie ? 3 : 2), u16{arch_info.elf_machine}, u32{1}, u64{image_base + text_off}, u64{64});
+    put(52, u16{64}, u16{56}, phnum);
+    constexpr u32 pt_load = 1, pt_note = 4, pt_gnu_stack = 0x6474e551, pt_gnu_relro = 0x6474e552,
+                  pt_gnu_property = 0x6474e553, pf_x = 1, pf_w = 2, pf_r = 4;
     usize ph = 64;
     auto segment = [&](u32 type, u32 flags, u64 off, u64 addr, u64 file_size, u64 mem_size, u64 align) {
         put(ph, type, flags, off, addr, addr, file_size, mem_size, align);
         ph += 56;
     };
     segment(pt_load, pf_r | pf_x, 0, image_base, text_end, text_end, page);
-    segment(pt_load, pf_r, ro_off, ro_addr, ro.size(), ro.size(), page);
+    segment(pt_load, pf_r, ro_off, ro_addr, ro_size, ro_size, page);
     segment(pt_load, pf_r | pf_w, data_off, data_addr, data.size(), max<usize>(bss, 1), page);
     segment(pt_gnu_stack, pf_r | pf_w, 0, 0, 0, 0, 16);
+    if (has_relro) segment(pt_gnu_relro, pf_r, data_off, data_addr, relro_seg_size, relro_seg_size, 1);
+    if (has_prop) {
+        usize note_off = 64 + 7 * 56;
+        u32 feat = (img.a64_bti ? 1u : 0u) | (img.a64_pac ? 2u : 0u);
+        put(note_off, u32{4}, u32{16}, u32{5}, u32{0x00554E47}, u32{0xc0000000}, u32{4}, feat, u32{0});
+        segment(pt_note, pf_r, note_off, image_base + note_off, 32, 32, 8);
+        segment(pt_gnu_property, pf_r, note_off, image_base + note_off, 32, 32, 8);
+    }
     if (syms)
         append_symbols(out, tail, data_off + data.size(), img, m,
-                       {text_off, data_off, data.size(), max<usize>(bss, data.size()), data_addr, ro_off,
-                        ro.size(), ro_addr, &glob_addr, &glob_live});
+                       {image_base, text_off, data_off, data.size(), max<usize>(bss, data.size()), data_addr, ro_off,
+                        ro_size, ro_addr, &glob_addr, &glob_live});
     const u8 pad[16] = {};
+    Vec<u8> ro_pad(data_off - ro_off - ro_size, 0);
     auto bytes = [](const void* p, usize n) { return StringView(static_cast<const char*>(p), n); };
     write_output_file(path,
                       {bytes(out.data(), out.size()), bytes(img.code, img.code_size), bytes(pad, ro_off - text_end),
-                       bytes(ro.data(), ro.size()), bytes(pad, data_off - ro_off - ro.size()),
+                       bytes(ro.data(), ro_size), bytes(ro_pad.data(), ro_pad.size()),
                        bytes(data.data(), data.size()), bytes(tail.data(), tail.size())},
                       true);
 #endif

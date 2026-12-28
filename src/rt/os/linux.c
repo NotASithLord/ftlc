@@ -293,7 +293,11 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
   char* tcb = (char*)(((long)t - 64) & -align);
   void* memset(void* d, int c, unsigned long n);
   if (reused) {
+#if defined(__ftl_host_os__)
     char *z = tcb - tls, *a = (char*)(((long)z + 4095) & -4096L), *b = (char*)((long)tcb & -4096L);
+#else
+    char *z = tcb - tls, *a = (char*)(((long)z + g - 1) & -g), *b = (char*)((long)tcb & -g);
+#endif
     if (b - a < 65536 || __builtin_syscall(__FTL_NR_madvise, (long)a, b - a, 4) < 0) a = b = z;
     memset(z, 0, (unsigned long)(a - z));
     memset(b, 0, (unsigned long)(map + size - b));

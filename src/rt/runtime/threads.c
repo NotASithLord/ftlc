@@ -2,10 +2,21 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 long __ftl_tls_info[5] = {1, 1, 1, 64, 1};
+unsigned long __stack_chk_guard;
 void __ftl_ssp_init(void) {
-  const unsigned char* r = (const unsigned char*)__ftl_auxval(25);
   unsigned long c = 0;
+#if defined(__APPLE__)
+  __builtin_syscall(__FTL_NR_getrandom, (long)&c, 8, 0);
+  c &= ~0xFFUL;
+#else
+  const unsigned char* r = (const unsigned char*)__ftl_auxval(25);
   for (int i = 1; r && i < 8; i++) c |= (unsigned long)r[i] << (8 * i);
+  if (!c) {
+    __builtin_syscall(__FTL_NR_getrandom, (long)&c, 8, 0);
+    c &= ~0xFFUL;
+  }
+#endif
+  __stack_chk_guard = c;
   ((unsigned long*)__ftl_tls_info[2])[5] = c;
 }
 long __ftl_futex_wait(volatile void* a, int v);

@@ -19,6 +19,9 @@ struct CodegenOptions {
     bool symbols = false;
     int stack_protector = 0;
     IR::Function* stack_chk_fail = nullptr;
+    bool pie = false;
+    bool a64_pac = false;
+    bool a64_bti = false;
 };
 
 struct ExecutableState;
@@ -138,6 +141,10 @@ struct LinkImage {
     u32 code_align = 16;
     Vec<Reloc> relocs;
     i32 tcb = -1;
+    i32 pie_relocs = -1;
+    bool pie = false;
+    bool a64_pac = false;
+    bool a64_bti = false;
     bool debug = false;
     bool symbols = false;
     bool cxx = true;

@@ -46,6 +46,8 @@ char* __ftl_mmap_raw(long n) {
 #if defined(__aarch64__) && defined(__linux__)
 int __ftl_page_size(void);
 #define __FTL_PAGE_MASK ((unsigned long)__ftl_page_size() - 1)
+#elif defined(__APPLE__)
+#define __FTL_PAGE_MASK 16383UL
 #else
 #define __FTL_PAGE_MASK 4095UL
 #endif
@@ -339,7 +341,10 @@ char* __ftl_new_chunk(long* size) {
   return a;
 }
 char* __ftl_chunk(long n) {
-  if (n > 262144) return __ftl_mmap_raw((n + 4095) & ~4095L);
+  if (n > 262144) {
+    long pm = (long)__FTL_PAGE_MASK;
+    return __ftl_mmap_raw((n + pm) & ~pm);
+  }
   if (n > __ftl_heap_left) {
     long size;
     char* c = __ftl_new_chunk(&size);
@@ -442,7 +447,8 @@ __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
       __ftl_last_block_zeroed = 0;
       return b;
     }
-    long len = ((long)n + 16 + 4095) & ~4095L;
+    long pm = (long)__FTL_PAGE_MASK;
+    long len = ((long)n + 16 + pm) & ~pm;
     long up = (len + 2097151) & ~2097151L;
     if (up - len <= len / 16) len = up;
     else if (len >= 2097152) len = (len + 65535) & ~65535L;
@@ -791,9 +797,10 @@ void* realloc(void* p, unsigned long n) {
   if ((long)n > old && cls < 105 && __ftl_grow_in_place(c, w, n)) return p;
   if (cls == 255 && n > 1048576) {
     if ((long)n <= old && ((long)n >= old / 2 || old - (long)n <= 8388608)) return p;
-    long len = ((long)n + 16 + 4095) & ~4095L, exact = len;
+    long pm = (long)__FTL_PAGE_MASK;
+    long len = ((long)n + 16 + pm) & ~pm, exact = len;
 #if !defined(__wasm__)
-    if ((long)n > old) len += len / 8 & ~4095L;
+    if ((long)n > old) len += len / 8 & ~pm;
 #endif
     long r = __builtin_syscall(__FTL_NR_mremap, (long)(c - 16), old + 16, len, 1);
     if (r < 0 && r > -4096 && len > exact)

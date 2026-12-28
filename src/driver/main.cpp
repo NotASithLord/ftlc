@@ -219,6 +219,9 @@ struct LinkFlags {
     bool hardened = false;
     bool common = false;
     bool frame_pointer = false;
+    bool pie = false;
+    bool a64_pac = false;
+    bool a64_bti = false;
 };
 
 struct Options {
@@ -869,6 +872,8 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    bool bp_given = false;
+    bool pie_given = false;
     i64 cxx_year = 0;
     for (int i = 1; i < argc; ++i) {
         String a = argv[i];
@@ -942,7 +947,28 @@ Options parse_args(int argc, char** argv) {
         } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
-            if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64) {
+                StringView mode = StringView(a).substr(20);
+                bp_given = true;
+                if (mode == "none") {
+                    o.link.a64_pac = o.link.a64_bti = false;
+                } else if (mode == "standard") {
+                    o.link.a64_pac = o.link.a64_bti = true;
+                } else {
+                    bool pac = false, bti = false, ok = !mode.empty();
+                    for (StringView part : Ftl::split(mode, '+')) {
+                        if (part == "pac-ret" || part == "leaf") pac = true;
+                        else if (part == "bti") bti = true;
+                        else if (part == "standard") pac = bti = true;
+                        else if (part == "none") pac = bti = false;
+                        else ok = false;
+                    }
+                    if (!ok) option_error("'%s': unsupported ARM64 branch protection mode", a.c_str());
+                    o.link.a64_pac = pac, o.link.a64_bti = bti;
+                }
+            } else if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) {
+                ignored_hardening.push_back(a);
+            }
         } else if (a == "-dumpmachine" || a == "-dumpversion" || a == "-dumpfullversion") {
             if (a == "-dumpmachine") std::puts(target_triple().c_str());
             else std::puts(a == "-dumpversion" ? "16" : "16.2.0");
@@ -1053,7 +1079,12 @@ Options parse_args(int argc, char** argv) {
             if (StringView p = StringView(a).substr(a.starts_with("-fno-") ? 5 : 2);
                 p == "pic" || p == "PIC" || p == "pie" || p == "PIE") {
                 o.pic = a[2] == 'n' ? 0 : p[1] == 'I' ? 2 : 1, o.pie = p[2] == 'e' || p[2] == 'E' ? o.pic : 0;
-                if (o.pic) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+                if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64 && Ftl::target_os_linux) {
+                    if (p == "pie" || p == "PIE") o.link.pie = (a[2] != 'n'), pie_given = true;
+                    else if (o.pic) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+                } else {
+                    if (o.pic) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+                }
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
             if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
@@ -1063,7 +1094,15 @@ Options parse_args(int argc, char** argv) {
                              "change nothing in its output)", a.c_str());
             if (e->warn && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
         }
-        else if (a.starts_with("-g") && !a.starts_with("-gz") && !a.starts_with("-gsplit") && !a.starts_with("-gcolumn")
+        else if (a == "-pie" || a == "-static-pie") {
+            if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64 && Ftl::target_os_linux)
+                o.link.pie = true, pie_given = true;
+            else
+                note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+        } else if (a == "-no-pie") {
+            if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64 && Ftl::target_os_linux)
+                o.link.pie = false, pie_given = true;
+        } else if (a.starts_with("-g") && !a.starts_with("-gz") && !a.starts_with("-gsplit") && !a.starts_with("-gcolumn")
                  && !a.starts_with("-gno-") && !a.starts_with("-grecord") && !a.starts_with("-gstrict")
                  && a != "-gpubnames")
             o.link.debug = a != "-g0";
@@ -1073,10 +1112,8 @@ Options parse_args(int argc, char** argv) {
                                             || a == "-mno-avx256-split-unaligned-load"
                                             || a == "-mno-avx256-split-unaligned-store")))
             continue;
-        else if (a == "-pie" || a == "-static-pie")
-            note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
         else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64" || a == "-rdynamic"
-                 || a == "-no-pie" || a.starts_with("-static"))
+                 || a.starts_with("-static"))
             continue;
         else if (a.starts_with("-x") && (a.size() > 2 || i + 1 < argc)) {
             String l = a.size() > 2 ? a.substr(2) : String(argv[++i]);
@@ -1237,6 +1274,12 @@ Options parse_args(int argc, char** argv) {
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
+    if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64) {
+        if (o.link.hardened && !bp_given) o.link.a64_pac = o.link.a64_bti = true;
+        if constexpr (Ftl::target_os_linux) {
+            if (o.link.hardened && !pie_given) o.link.pie = true;
+        }
+    }
     if (o.link.hardened && !ssp_given && !Ftl::target_has_stack_protector)
         ignored_hardening.push_back("-fstack-protector-strong (from -fhardened)");
     if (!Ftl::diag_no_warnings()) {
@@ -1337,6 +1380,11 @@ Options parse_args(int argc, char** argv) {
     if (o.pic)
         o.predefs.insert(0, std::format("#define __pic__ {0}\n#define __PIC__ {0}\n", int(o.pic))
                                 + (o.pie ? std::format("#define __pie__ {0}\n#define __PIE__ {0}\n", int(o.pie)) : ""));
+    if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64) {
+        if (o.link.pie && !o.pie) o.predefs.insert(0, "#define __PIE__ 2\n#define __PIC__ 2\n");
+        if (o.link.a64_bti) o.predefs.insert(0, "#define __ARM_FEATURE_BTI_DEFAULT 1\n");
+        if (o.link.a64_pac) o.predefs.insert(0, "#define __ARM_FEATURE_PAC_DEFAULT 1\n");
+    }
     if (o.link.unsigned_char != !Ftl::arch_info.char_signed)
         o.predefs = (o.link.unsigned_char ? "#define __CHAR_UNSIGNED__ 1\n" : "#undef __CHAR_UNSIGNED__\n") + o.predefs;
     return o;
@@ -1848,6 +1896,9 @@ constexpr LinkFlagField link_flag_fields[] = {
     {"sspall", &LinkFlags::ssp_all, false},      {"hardened", &LinkFlags::hardened, false},
     {"common", &LinkFlags::common, false},
     {"fp", &LinkFlags::frame_pointer, false},
+    {"pie", &LinkFlags::pie, false},
+    {"a64pac", &LinkFlags::a64_pac, false},
+    {"a64bti", &LinkFlags::a64_bti, false},
 };
 
 void code_flags(const Options& opt) {
@@ -3273,6 +3324,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
+    co.pie = opt.link.pie;
+    co.a64_pac = opt.link.a64_pac;
+    co.a64_bti = opt.link.a64_bti;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
