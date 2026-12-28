@@ -1498,8 +1498,8 @@ TextScan scan_text(StringView src, bool plugins = true) {
 Vec<usize> include_offsets(StringView src) { return scan_text(src, false).includes; }
 
 bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
-    if constexpr (!Ftl::target_has_x86_vector_ops) return false;
-    static const char* const headers[] = {"immintrin.h", "x86intrin.h", "emmintrin.h", "xmmintrin.h", "pmmintrin.h",
+    if constexpr (!Ftl::target_has_x86_vector_ops && Ftl::arch_info.arch != Ftl::Arch::A64) return false;
+    static const char* const headers[] = {"arm_neon.h", "immintrin.h", "x86intrin.h", "emmintrin.h", "xmmintrin.h", "pmmintrin.h",
         "tmmintrin.h", "smmintrin.h", "nmmintrin.h", "wmmintrin.h", "cpuid.h", "x86gprintrin.h", "mmintrin.h"};
     for (usize i : offsets) {
         usize a = src.find_first_of("<\"\n", i + 8);
@@ -3332,9 +3332,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !debug_env().syms) {
-#if defined(FTL_ARCH_X64)
+    if ((Ftl::target_is_x64 || Ftl::arch_info.arch == Ftl::Arch::A64) && !opt.emit_ir && !inline_notes && !facts
+        && opt.pgo == Options::Pgo::None && !co.debug && !co.symbols && !debug_env().syms) {
+#if defined(FTL_ARCH_X64) || defined(FTL_ARCH_A64)
         exe.copies = true;
 #endif
         memo.init();

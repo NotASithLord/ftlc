@@ -90,7 +90,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
     }
     for (Block* b : f.blocks) {
-        if (!target_has_x86_vector_ops || !any_v128) break;
+        if (!(target_has_x86_vector_ops || arch_info.arch == Arch::A64) || !any_v128) break;
         const Vec<Inst*>& v = b->insts;
         for (usize k = 0; k < v.size(); ++k) {
             auto zero_at = [&](const Inst* st, i64& off) -> Inst* {
@@ -271,8 +271,10 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             Vec<Inst*> seq;
             Vec<Pair<i64, Inst*>> vals;
             auto sb = IRBuilder(f).collect(b, seq);
-            bool vec = target_has_x86_vector_ops && m->align() >= 16 && m->imm % m->align() == 0;
-            Ty vt = m->align() == 64 ? Ty::V512 : m->align() == 32 ? Ty::V256 : Ty::V128;
+            bool vec = (target_has_x86_vector_ops && m->align() >= 16 && m->imm % m->align() == 0)
+                || (arch_info.arch == Arch::A64 && m->align() >= 16 && m->imm % 16 == 0);
+            i64 vw = arch_info.arch == Arch::A64 ? 16 : m->align();
+            Ty vt = vw == 64 ? Ty::V512 : vw == 32 ? Ty::V256 : Ty::V128;
             bool fl = !vec && m->imm % 4 == 0 && m->imm <= 16
                 && ((dst->op == Op::Alloca && floats[dst->id] == OnlyFloatAccess)
                    || (src->op == Op::Alloca && floats[src->id] == OnlyFloatAccess));
@@ -283,7 +285,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             SmallVec<Word, 8> words;
             bool known = true;
             for (i64 off = 0; off < m->imm;) {
-                i64 w = vec             ? m->align()
+                i64 w = vec             ? vw
                     : fl                ? 4
                     : m->imm - off >= 8 ? 8
                     : m->imm - off >= 4 ? 4

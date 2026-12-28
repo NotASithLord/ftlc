@@ -89,6 +89,16 @@ bool widen_counted_extensions(Function& f);
     if constexpr (target_has_x86_vector_ops) return true;
     if constexpr (target_vector_bits < 128) return false;
     if (op == Op::VConst) return vt == Ty::V2F64 || vt == Ty::V128;
+    if constexpr (arch_info.arch == Arch::A64) {
+        if (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
+            return op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub
+                || op == Op::FMul || op == Op::FDiv || op == Op::FSqrt || op == Op::FFma || op == Op::FNeg
+                || op == Op::FAbs || op == Op::FMin || op == Op::FMax;
+        if (vt == Ty::V128 && (lane == Ty::I8 || lane == Ty::I16 || lane == Ty::I32 || lane == Ty::I64))
+            return op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::Add || op == Op::Sub
+                || (op == Op::Mul && lane != Ty::I64) || op == Op::And || op == Op::Or || op == Op::Xor;
+        return false;
+    }
     return (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
         && (op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub || op == Op::FMul
             || op == Op::FDiv || op == Op::FSqrt);

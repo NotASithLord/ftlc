@@ -2142,10 +2142,17 @@ class Lowerer {
                               "integer constant");
             return c->imm;
         };
-        if constexpr (!target_has_x86_vector_ops) {
+        if constexpr (!target_has_x86_vector_ops && arch_info.arch != Arch::A64) {
             if (n == "__builtin_ftl_vop" || n == "__builtin_ftl_vop3" || n == "__builtin_ftl_vopk"
                 || n == "__builtin_ftl_vmload" || n == "__builtin_ftl_vmstore" || n == "__builtin_ftl_vmaskload"
                 || n == "__builtin_ftl_vmaskstore" || n == "__builtin_ftl_vtoint" || n == "__builtin_ftl_vgop"
+                || n == "__builtin_ftl_vtest"
+                || n == "__builtin_ftl_vstr")
+                fatal(e->loc, "'{}': target vector intrinsics are not available on {}", n,
+                      target_name());
+        } else if constexpr (arch_info.arch == Arch::A64) {
+            if (n == "__builtin_ftl_vopk" || n == "__builtin_ftl_vmload" || n == "__builtin_ftl_vmstore"
+                || n == "__builtin_ftl_vmaskload" || n == "__builtin_ftl_vmaskstore" || n == "__builtin_ftl_vgop"
                 || n == "__builtin_ftl_vtest"
                 || n == "__builtin_ftl_vstr")
                 fatal(e->loc, "'{}': x86 vector intrinsics are not available on {}", n,
@@ -2167,6 +2174,18 @@ class Lowerer {
             || (n == "__builtin_ftl_vop3" && e->cargs().size() == 5)) {
             i64 enc = constant(e->cargs()[0]);
             Inst* d = value(e->cargs()[1]);
+            if constexpr (arch_info.arch == Arch::A64) {
+                Inst* x = vload(value(e->cargs()[2]), false, false);
+                bool one = (u64(enc) >> 32 & 1) != 0;
+                Inst* y = one ? nullptr : vload(value(e->cargs()[3]), false, false);
+                if (one) value(e->cargs()[3]);
+                Inst* z = e->cargs().size() == 5 ? vload(value(e->cargs()[4]), false, false) : nullptr;
+                Inst* r = one ? emit(Op::VOp, Ty::V128, {x})
+                              : z ? emit(Op::VOp, Ty::V128, {x, y, z}) : emit(Op::VOp, Ty::V128, {x, y});
+                r->imm = enc;
+                vstore(d, r);
+                return d;
+            }
             Inst* x = enc & vop_ksrc ? vload_t(value(e->cargs()[2]), Ty::I64)
                                      : vload(value(e->cargs()[2]), enc & vop_x256, enc & vop_x512);
             bool one = (enc & (vop_ext_form | vop_unary | vop_ksrc)) != 0;

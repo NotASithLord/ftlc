@@ -49,6 +49,8 @@ struct FuncCode {
     A64Asm a;
     Vec<DataFix> data;
     Vec<CallFix> calls;
+    usize code_hash = 0;
+    FuncCodeCache::Code cached;
 };
 
 bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
@@ -1918,18 +1920,55 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     return a_.ins(prfm((i->imm & 4) << 2 | level[i->imm & 3], Rn(i->ops[0], S0)));
                 }
                 break;
+            case Op::VToInt:
+                if (live(i)) vtoint(i);
+                return;
             default:
                 if (live(i)) unary(i);
                 return;
         }
         fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
     }
+    void vtoint(Inst* i) {
+        u64 kind = u64(i->imm) & 15;
+        u32 v = F(i->ops[0], FS0);
+        if (kind == u64(VToIntKind::LowF32) || kind == u64(VToIntKind::LowF64)) {
+            u32 d = D(i, FS0);
+            if (v != d) a_.ins(fp_unary(FpUnary::Mov, kind == u64(VToIntKind::LowF64), d, v));
+            return done(i, d);
+        }
+        u32 d = D(i, S0);
+        if (kind == u64(VToIntKind::Low64)) a_.ins(fmov_to_gpr(1, d, v));
+        else if (kind == u64(VToIntKind::Low32)) a_.ins(fmov_to_gpr(0, d, v));
+        else if (kind == u64(VToIntKind::Extract)) {
+            u32 lane = u32(u64(i->imm) >> 8 & 255), bytes = u32(u64(i->imm) >> 16 & 15);
+            a_.ins(vumov(bytes, lane, d, v));
+        } else {
+            fatal("internal: a64: unsupported VToInt kind %llu in %s", static_cast<unsigned long long>(kind), codegen_fn);
+        }
+        done(i, d);
+    }
     void vector(Inst* i) {
         static constexpr VOp3 ops[] = {VOp3::FAdd, VOp3::FSub, VOp3::FMul, VOp3::FDiv};
         bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
         u32 d = D(i, FS0), dbl = !f32;
         Inst* x = i->ops.empty() ? nullptr : i->ops[0];
-        if (i->op == Op::Splat && x->is_const(0)) {
+        if (i->op == Op::VOp) {
+            u32 w = u32(i->imm), flags = u32(u64(i->imm) >> 32);
+            if (flags & 1) {
+                u32 ra = F(x, FS0);
+                a_.ins(w | ra << 5 | d);
+            } else if (flags & 2) {
+                u32 rc = F(i->ops[0], FS0), ra = F(i->ops[1], FS1), rb = F(i->ops[2], FS2);
+                u32 dst = (d == ra || d == rb) ? FS0 : d;
+                if (dst != rc) a_.ins(vmov(dst, rc));
+                a_.ins(w | rb << 16 | ra << 5 | dst);
+                if (dst != d) a_.ins(vmov(d, dst));
+            } else {
+                u32 ra = F(x, FS0), rb = F(i->ops[1], FS1);
+                a_.ins(w | rb << 16 | ra << 5 | d);
+            }
+        } else if (i->op == Op::Splat && x->is_const(0)) {
             a_.ins(vmovi_zero(d));
         } else if (i->op == Op::VConst && ty_size(i->ty) == 16) {
             u64 half[2];
@@ -1938,15 +1977,47 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.mov_imm(1, S1, half[1]);
             a_.ins(fmov_from_gpr(1, d, S0));
             a_.ins(vins_d1(d, S1));
-        } else if (i->op == Op::Splat && lanes && i->imm == 0 && x->ty == (f32 ? Ty::F32 : Ty::F64)) {
-            a_.ins(vdup_lane0(dbl, d, F(x, FS1)));
+        } else if (i->op == Op::Splat && (lanes || is_fp(x->ty))) {
+            u32 f_dbl = (i->ty == Ty::V2F64 || i->mem == Ty::F64 || x->ty == Ty::F64) ? 1 : 0;
+            u32 r = F(x, FS1);
+            if (i->imm == 0) a_.ins(vdup_lane0(f_dbl, d, r));
+            else a_.ins(fp_unary(FpUnary::Mov, f_dbl, d, r));
+        } else if (i->op == Op::Splat) {
+            u32 sz = i->mem == Ty::I8 ? 0 : i->mem == Ty::I16 ? 1 : i->mem == Ty::I32 ? 2 : 3;
+            u32 rx = R(x, S0);
+            if (i->imm == 0) a_.ins(vdup_q_gpr(sz, d, rx));
+            else a_.ins(fmov_from_gpr(sz == 3 ? 1 : 0, d, rx));
         } else if (i->op == Op::Copy || i->op == Op::Bitcast) {
             if (u32 r = F(x, FS0); r != d) a_.ins(vmov(d, r));
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
+        } else if (lanes && i->op == Op::FFma) {
+            u32 ra = F(i->ops[0], FS1), rb = F(i->ops[1], FS2), rc = F(i->ops[2], FS0);
+            u32 dst = (d == ra || d == rb) ? FS0 : d;
+            if (dst != rc) a_.ins(vmov(dst, rc));
+            a_.ins(vop3(VOp3::FMla, dbl, dst, ra, rb));
+            if (dst != d) a_.ins(vmov(d, dst));
         } else if (lanes && i->op == Op::FSqrt) {
             a_.ins(vfsqrt(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FAbs) {
+            a_.ins(vfabs(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FNeg) {
+            a_.ins(vfneg(dbl, d, F(x, FS0)));
+        } else if (lanes && (i->op == Op::FMin || i->op == Op::FMax)) {
+            u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+            a_.ins(vop3(i->op == Op::FMax ? VOp3::FMax : VOp3::FMin, dbl, d, a, b));
+        } else if (i->op == Op::And || i->op == Op::Or || i->op == Op::Xor) {
+            u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+            VOp3 op = i->op == Op::And ? VOp3::And : i->op == Op::Or ? VOp3::Orr : VOp3::Eor;
+            a_.ins(vop3(op, 0, d, a, b));
+        } else if (i->op == Op::Add || i->op == Op::Sub || i->op == Op::Mul) {
+            u32 sz = i->mem == Ty::I8 ? 0 : i->mem == Ty::I16 ? 1 : i->mem == Ty::I32 ? 2 : 3;
+            u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+            if (i->op == Op::Add) a_.ins(vadd_i(sz, d, a, b));
+            else if (i->op == Op::Sub) a_.ins(vsub_i(sz, d, a, b));
+            else if (sz < 3) a_.ins(vmul_i(sz, d, a, b));
+            else fatal("internal: a64: 64-bit integer vector multiply has no NEON form in {}", codegen_fn);
         } else {
             fatal("internal: a64: vector operation '{}' in {}: no NEON form (ir/passes.h target_vector_op)",
                   op_name(i->op), codegen_fn);
@@ -2624,6 +2695,7 @@ struct ExecutableState {
     FuncCode entry;
     i32 tcb = -1;
     i32 pie_relocs = -1;
+    Vec<const Function*> memo_calls;
 };
 #if defined(__GNUC__) && !defined(__clang__) && !defined(__FTLC__)
 #pragma GCC diagnostic pop
@@ -2638,6 +2710,13 @@ void Executable::begin(IR::Module& m) {
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
+    s_->memo_calls.clear();
+    if (memo_on)
+        for (const Function* g : m.funcs)
+            if (g->is_runtime
+                && (g->name == "memset" || g->name == "memmove" || g->name == "__ftl_sincosf2" || g->name == "__ftl_sincos2"
+                    || g->name == "__ftl_fd_write"))
+                s_->memo_calls.push_back(g);
     if constexpr (!target_os_macos) {
         if (opts_.pie) {
             IR::Global pr;
@@ -2720,14 +2799,609 @@ void Executable::begin(IR::Module& m) {
     a.ins(brk0());
 }
 
+namespace {
+
+template <class T>
+struct Ordinals {
+    Vec<T> list;
+    UnorderedMap<T, i32> at;
+    static constexpr usize few = 16;
+    [[nodiscard]] i32 find(T x) const {
+        if (list.size() <= few) {
+            for (usize k = 0; k < list.size(); ++k)
+                if (list[k] == x) return i32(k);
+            return -1;
+        }
+        auto it = at.find(x);
+        return it == at.end() ? -1 : it->second;
+    }
+    i32 ordinal(T x) {
+        i32 k = find(x);
+        if (k >= 0) return k;
+        list.push_back(x);
+        if (list.size() == few + 1)
+            for (usize j = 0; j < list.size(); ++j) at.emplace(list[j], i32(j));
+        else if (list.size() > few + 1) at.emplace(x, i32(list.size() - 1));
+        return i32(list.size() - 1);
+    }
+    [[nodiscard]] usize size() const { return list.size(); }
+};
+
+struct CodeRefs {
+    Ordinals<i32> globals, strings;
+    Ordinals<Function*> callees;
+};
+
+struct KeyWords {
+    Vec<u64> w;
+    KeyWords& add_u64(u64 v) {
+        w.push_back(v);
+        return *this;
+    }
+    KeyWords& field(StringView s) {
+        w.push_back(s.size());
+        usize at = w.size();
+        w.resize(at + (s.size() + 7) / 8, 0);
+        if (!s.empty()) std::memcpy(w.data() + at, s.data(), s.size());
+        return *this;
+    }
+};
+
+void key_u64(KeyWords& h, u64 v) { h.add_u64(v); }
+template <class T>
+void key_bytes(KeyWords& h, const Vec<T>& v) {
+    h.field(StringView(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(T)));
+}
+
+void key_pieces(KeyWords& h, const Function& f) {
+    h.add_u64(f.ret_pieces.size());
+    for (const Function::RetPiece& r : f.ret_pieces)
+        key_u64(h, u64(r.offset) | u64(u8(r.mem)) << 8 | u64(r.sign) << 16);
+    h.add_u64(f.arg_pieces.size());
+    for (const Function::ArgPiece& a : f.arg_pieces)
+        key_u64(h, u64(a.param) | u64(a.align) << 8 | u64(a.p.offset) << 16 | u64(u8(a.p.mem)) << 24
+                       | u64(a.p.sign) << 32);
+}
+
+u64 key_flags(const Function& f) {
+    return u64(f.writes_other) | u64(f.raises_isa) << 1 | u64(f.avx512_target) << 2 | u64(f.is_runtime) << 3 | u64(f.grows) << 4
+         | u64(f.declared_inline) << 5 | u64(f.in_class) << 6 | u64(f.always_inline) << 7 | u64(f.never_entered) << 8
+         | u64(f.reg_ret) << 9 | u64(f.has_call_hi) << 10 | u64(f.weak_inline) << 11
+         | u64(u8(f.allocator)) << 16 | u64(f.attrs) << 24 | u64(u8(f.dispatch_arg)) << 40
+         | u64(f.ret_align) << 48 | u64(u8(f.ret_ty)) << 56;
+}
+
+void key_signature(KeyWords& h, const Function& f) {
+    h.field(f.name);
+    key_bytes(h, f.no_capture);
+    key_u64(h, f.written_params);
+    key_u64(h, key_flags(f) | u64(f.reachable) << 12);
+    key_bytes(h, f.restrict_params);
+    key_bytes(h, f.params);
+    key_pieces(h, f);
+    key_u64(h, u64(f.byval_plan));
+    h.add_u64(f.local_consts.size());
+    for (const Vec<u8>& c : f.local_consts) key_bytes(h, c);
+}
+
+void key_string(KeyWords& h, const Module& m, i64 s) {
+    if (s < 0 || u64(s) >= m.strings.size()) return key_u64(h, ~u64{0});
+    h.field(m.strings[s]);
+}
+
+void key_global(KeyWords& h, const Module& m, i64 g, bool bytes, const CodeRefs* refs = nullptr) {
+    if (g < 0 || u64(g) >= m.globals.size()) return key_u64(h, ~u64{0});
+    const Global& x = m.globals[g];
+    usize dot = refs ? x.name.find_last_not_of("0123456789") : 0;
+    h.field(dot + 1 < x.name.size() && dot && dot != StringView::npos && x.name[dot] == '.' ? StringView(x.name).substr(0, dot) : StringView(x.name));
+    if (bytes) key_bytes(h, x.data);
+    key_u64(h, u64(x.size) | u64(x.align) << 32);
+    key_u64(h, u64(x.zero) | u64(x.tls) << 1);
+    if (bytes) {
+        key_u64(h, x.relocs.size());
+        for (const Global::Reloc& r : x.relocs) {
+            key_u64(h, r.offset);
+            if (!refs || (r.string_index < 0) == (r.global_index < 0))
+                key_u64(h, u64(r.string_index)), key_u64(h, u64(r.global_index));
+            else if (r.string_index >= 0)
+                key_string(h, m, r.string_index), key_u64(h, u64(refs->strings.find(r.string_index)) << 2 | 1);
+            else
+                key_global(h, m, r.global_index, false, refs), key_u64(h, u64(refs->globals.find(r.global_index)) << 2 | 2);
+            key_u64(h, u64(r.addend));
+        }
+    }
+}
+
+template <bool exact>
+Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, StringView salt, CodeRefs& refs,
+                   bool portable) {
+    static thread_local KeyWords h;
+    h.w.clear();
+    h.field("ftlc a64 function code 1").field(salt);
+    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10
+                   | u64(o.a64_pac) << 11 | u64(o.a64_bti) << 12 | u64(target_os_macos) << 13);
+    key_u64(h, u64(m.null_checks) << 5 | u64(m.optimize_size) << 6);
+    key_signature(h, f);
+    if constexpr (exact) key_u64(h, u64(f.user_body));
+    if (o.stack_protector && o.stack_chk_fail) refs.callees.ordinal(o.stack_chk_fail);
+    if constexpr (target_os_macos) {
+        if (o.stack_protector) {
+            if (auto g = find(m.globals, "__stack_chk_guard", &Global::name); g != m.globals.end())
+                refs.globals.ordinal(i32(g - m.globals.begin()));
+        }
+        if (auto g = find(m.globals, "__ftl_tls_slot", &Global::name); g != m.globals.end())
+            refs.globals.ordinal(i32(g - m.globals.begin()));
+    }
+    key_u64(h, u64(f.next_id));
+    h.add_u64(f.blocks.size());
+    for (const Block* b : f.blocks) {
+        key_u64(h, u64(b->id) | u64(b->cold) << 32 | u64(b->in_handler) << 33);
+        if constexpr (exact)
+            key_u64(h, u64(b->dispatch) | u64(b->hint_cold) << 1 | u64(b->vector_loop) << 2), key_u64(h, b->count);
+        key_u64(h, u64(b->rpo) | u64(u32(b->loop_depth)) << 32);
+        key_u64(h, b->idom ? u64(b->idom->id) : ~u64{0});
+        h.add_u64(b->preds.size());
+        for (const Block* p : b->preds) key_u64(h, u64(p->id));
+        h.add_u64(b->succs.size());
+        for (const Block* p : b->succs) key_u64(h, u64(p->id));
+        h.add_u64(b->insts.size());
+        for (const Inst* i : b->insts) {
+            key_u64(h, u64(u8(i->op)) | u64(u8(i->ty)) << 8 | u64(u8(i->mem)) << 16
+                           | u64(i->mem_signed) << 24 | u64(i->dead) << 25 | u64(i->nsw) << 26 | u64(i->fresh) << 27
+                           | u64(i->lifetime) << 28 | u64(i->boolean) << 29 | u64(i->tbaa) << 32
+                           | u64(i->align_log) << 40 | std::min<u64>(i->ops.size(), 0xffff) << 48);
+            if (i->ops.size() >= 0xffff) key_u64(h, i->ops.size());
+            if constexpr (exact)
+                key_u64(h, u64(i->inbounds) | u64(i->unpredictable) << 1 | u64(i->extent) << 2 | u64(i->int_addr) << 3);
+            key_u64(h, u64(u32(i->id)) | u64(i->block ? i->block->id : -1) << 32);
+            if (i->op == Op::Call) {
+                if (!i->callee) key_u64(h, ~u64{0});
+                else {
+                    usize n = refs.callees.size();
+                    auto k = usize(refs.callees.ordinal(i->callee));
+                    key_u64(h, u64(k) | u64(i->callee == &f) << 40);
+                    if (refs.callees.size() > n) {
+                        const Function& c = *i->callee;
+                        h.field(c.name);
+                        key_u64(h, u64(c.attrs) | u64(c.reg_ret) << 16 | u64(c.is_runtime) << 17
+                                       | u64(c.fnptr_table.size()) << 18 | u64(c.fnptr_unchecked) << 63);
+                        if constexpr (exact) key_u64(h, u64(u8(c.dispatch_arg)));
+                    }
+                }
+            } else if (!portable
+                       || !(i->op == Op::GlobalAddr || i->op == Op::StrAddr || (i->op == Op::VConst && i->imm >= 0))) {
+                key_u64(h, u64(i->imm));
+            }
+            if ((i->op == Op::GlobalAddr || i->op == Op::VConst) && i->imm >= 0) {
+                usize n = refs.globals.size();
+                key_u64(h, u64(refs.globals.ordinal(i32(i->imm))));
+                if (refs.globals.size() > n || i->op == Op::VConst)
+                    key_global(h, m, i->imm, i->op == Op::VConst, portable ? &refs : nullptr);
+            } else if (i->op == Op::StrAddr) {
+                usize n = refs.strings.size();
+                key_u64(h, u64(refs.strings.ordinal(i32(i->imm))));
+                if (refs.strings.size() > n) key_string(h, m, i->imm);
+            } else if (is_asm(i, AsmOp::Blob) || is_asm(i, AsmOp::NakedBlob)) {
+                key_string(h, m, asm_arg(i));
+            }
+            auto op_id = [](const Inst* x) { return x ? u64(u32(x->id)) : u64{0xffffffff}; };
+            usize n = i->ops.size(), k = 0;
+            for (; k + 1 < n; k += 2) key_u64(h, op_id(i->ops[k]) | op_id(i->ops[k + 1]) << 32);
+            if (k < n) key_u64(h, op_id(i->ops[k]));
+        }
+    }
+    h.add_u64(f.switches.size());
+    for (const SwitchTable& t : f.switches)
+        key_u64(h, u64(t.begin) | u64(t.end) << 32), key_u64(h, u64(t.weights) | u64(t.in_range) << 32);
+    h.add_u64(f.switch_cases.size());
+    for (const SwitchCase& c : f.switch_cases) key_u64(h, c.lo), key_u64(h, c.hi), key_u64(h, c.succ);
+    key_bytes(h, f.switch_weights);
+    return Hasher().add(StringView(reinterpret_cast<const char*>(h.w.data()), h.w.size() * 8)).finish();
+}
+Hash128 code_key(const Function& f, const Module& m, const CodegenOptions& o, StringView salt, CodeRefs& refs,
+                 bool portable = false, bool exact = true) {
+    return exact ? code_key_t<true>(f, m, o, salt, refs, portable) : code_key_t<false>(f, m, o, salt, refs, portable);
+}
+
+void code_put(String& out, u64 v) { out.append(reinterpret_cast<const char*>(&v), 8); }
+
+String encode_code(const FuncCode& fc, const CodeRefs& refs) {
+    String out;
+    code_put(out, fc.a.code.size());
+    out.append(reinterpret_cast<const char*>(fc.a.code.data()), fc.a.code.size());
+    code_put(out, fc.data.size());
+    for (DataFix r : fc.data) {
+        if (r.index >= 0 || r.is_string) {
+            i32 k = (r.is_string ? refs.strings : refs.globals).find(r.index);
+            if (k < 0) return {};
+            r.index = k;
+        }
+        code_put(out, r.at);
+        code_put(out, u64(i64(r.index)));
+        code_put(out, u64(r.addend));
+        code_put(out, u64(r.is_string) | u64(u8(r.kind)) << 8);
+    }
+    code_put(out, fc.calls.size());
+    for (const CallFix& c : fc.calls) {
+        i32 k = refs.callees.find(c.target);
+        if (k < 0) return {};
+        code_put(out, c.at);
+        code_put(out, u64(k));
+    }
+    return out;
+}
+
+bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc) {
+    auto get = [&](u64& v) {
+        if (in.size() < 8) return false;
+        std::memcpy(&v, in.data(), 8);
+        in.remove_prefix(8);
+        return true;
+    };
+    u64 n = 0;
+    if (!get(n) || n > in.size()) return false;
+    fc.a.code.resize(n);
+    if (n) std::memcpy(fc.a.code.data(), in.data(), n);
+    in.remove_prefix(n);
+    if (!get(n)) return false;
+    for (u64 k = 0; k < n; ++k) {
+        u64 at, index, addend, bits;
+        if (!get(at) || !get(index) || !get(addend) || !get(bits) || at + 4 > fc.a.code.size()) return false;
+        bool is_str = (bits & 1) != 0;
+        auto kind = static_cast<RelocKind>(bits >> 8 & 0xFF);
+        i32 idx = i32(i64(index));
+        if (idx >= 0 || is_str) {
+            const Vec<i32>& list = (is_str ? refs.strings : refs.globals).list;
+            if (idx < 0 || usize(idx) >= list.size()) return false;
+            idx = list[idx];
+        }
+        fc.data.push_back({u32(at), idx, i64(addend), is_str, kind});
+    }
+    if (!get(n)) return false;
+    for (u64 k = 0; k < n; ++k) {
+        u64 at, c;
+        if (!get(at) || !get(c) || c >= refs.callees.size() || at + 4 > fc.a.code.size()) return false;
+        fc.calls.push_back({u32(at), refs.callees.list[c]});
+    }
+    return in.empty();
+}
+
+struct RtMemoEntry {
+    u64 lo, hi;
+    u32 at, size;
+};
+#ifdef FTLC_RTMEMO_IMAGE
+#define FTLC_RTMEMO_INC "rtmemo.inc"
+#include FTLC_RTMEMO_INC
+#else
+constexpr char rtmemo_digest[] = "";
+constexpr RtMemoEntry rtmemo_entries[1] = {};
+constexpr usize rtmemo_count = 0;
+constexpr char rtmemo_bytes[] = "";
+constexpr u64 rtmemo_names[1] = {};
+constexpr usize rtmemo_name_count = 0;
+#endif
+#include "ftlc_src_digest.h"
+
+u64 memo_name(const Function& f, int level) { return Hasher().add(f.name).add_u64(u64(level)).finish().lo; }
+
+struct MemoPending {
+    u64 name;
+    Hash128 key, key_mem;
+    CodeRefs refs;
+    StringView stored;
+    Hash128 stored_key;
+    String owned;
+    String pack_key;
+    bool from_pack = false;
+    Vec<Function*> mem;
+};
+
+CodeRefs memo_refs_mem(const MemoPending& p) {
+    CodeRefs r = p.refs;
+    for (Function* g : p.mem) r.callees.ordinal(g);
+    return r;
+}
+
+String read_memo_file(const String& path) {
+    String out;
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return out;
+    char buf[65536];
+    for (isize n; (n = ::read(fd, buf, sizeof buf)) > 0;) out.append(buf, usize(n));
+    ::close(fd);
+    return out;
+}
+
+void key_callee_facts(KeyWords& h, const Function& c) {
+    h.field(c.name);
+    key_bytes(h, c.no_capture);
+    key_u64(h, c.written_params);
+    key_u64(h, key_flags(c) | u64(c.exc_entry_clear) << 12 | u64(c.keeps_exc_flag) << 13 | u64(c.exc_always) << 14
+                   | u64(c.loops) << 15);
+    key_u64(h, u64(c.ret_bool) | u64(c.vec_alloc) << 1 | u64(c.calls_vec_alloc) << 2 | u64(c.user_body) << 3
+                   | u64(c.undefined) << 4 | u64(c.tmpl_inst) << 5 | u64(c.naked_asm) << 6 | u64(c.fnptr_thunk) << 7
+                   | u64(c.fnptr_unchecked) << 8 | u64(c.may_div) << 9 | u64(c.stack_vectors) << 10
+                   | u64(c.calls_setjmp) << 11 | u64(c.dispatch_targets) << 16 | u64(c.sret_size) << 32);
+    key_bytes(h, c.restrict_params);
+    key_bytes(h, c.deref_params);
+    key_bytes(h, c.params);
+    key_pieces(h, c);
+    h.add_u64(c.fnptr_table.size());
+    for (const Function* t : c.fnptr_table) h.field(t ? StringView(t->name) : StringView());
+}
+
+void key_reached_globals(KeyWords& h, const Module& m, const CodeRefs& refs) {
+    const Vec<i32>& named = refs.globals.list;
+    Vec<i32> reached = named;
+    UnorderedMap<i32, usize> seen;
+    for (i32 g : named) seen.try_emplace(g, seen.size());
+    for (usize k = 0; k < reached.size(); ++k) {
+        auto g = usize(reached[k]);
+        const Global& x = m.globals[g];
+        if (k >= named.size())
+            key_global(h, m, reached[k], true, &refs), key_u64(h, u64(x.readonly) | u64(x.lazy_guard) << 1);
+        if (!x.readonly && (g >= m.written_globals.size() || m.written_globals[g])) continue;
+        for (const Global::Reloc& r : x.relocs)
+            if (r.global_index >= 0) {
+                auto [it, fresh] = seen.try_emplace(r.global_index, seen.size());
+                key_u64(h, it->second);
+                if (fresh) reached.push_back(r.global_index);
+            }
+    }
+}
+
+void memo_done(const Function& f, MemoPending& p, const FuncCode& out) {
+    FuncMemo* fm = func_memo;
+    if (!f.local_consts.empty() || f.asm_impossible_at) return;
+    if (p.stored.empty() && fm->disk.empty() && fm->record.empty()) return;
+    CodeRefs mem = f.byte_loop && !p.mem.empty() ? memo_refs_mem(p) : CodeRefs();
+    String now = encode_code(out, f.byte_loop && !p.mem.empty() ? mem : p.refs);
+    if (now.empty()) return;
+    Hash128 key = f.byte_loop ? p.key_mem : p.key;
+    if (!p.stored.empty()) {
+        if (now != p.stored || (p.stored_key != Hash128{} && key != p.stored_key))
+            fatal("{} of '{}' differs from its code generated now",
+                  p.from_pack ? "FTLC_CACHE_VERIFY: the cached code" : "FTLC_RTMEMO_VERIFY: the memo's code",
+                  f.name);
+        if (!p.from_pack) ++fm->hits;
+        return;
+    }
+    if (!fm->disk.empty()) write_file_atomically(fm->disk + p.key.hex(), now, true);
+    if (!fm->record.empty())
+        write_file_atomically(fm->record + "/" + key.hex() + "." + hash128(now).hex(), now, true),
+            write_file_atomically(fm->record + "/name-" + Hash128{p.name, 0}.hex().substr(16), key.hex(), true);
+}
+
+void code_of(Function& f, const Module& m, const CodegenOptions& opts, FuncCode& out) {
+    FuncCodeCache* c = func_code_cache;
+    if (!c || opts.debug || (m.asm_fixes && m.asm_fixes->contains(&f)))
+        return generate(&f, m, out, opts);
+    CodeRefs refs;
+    Hash128 h = code_key(f, m, opts, c->salt, refs);
+    String key(16, '\0');
+    std::memcpy(key.data(), &h.lo, 8);
+    std::memcpy(key.data() + 8, &h.hi, 8);
+    auto it = c->old.find(key);
+    if (it != c->old.end() && decode_code(it->second, refs, out)) {
+        ++c->hits;
+        if (c->verify) {
+            FuncCode fresh;
+            generate(&f, m, fresh, opts);
+            String now = encode_code(fresh, refs), was = encode_code(out, refs);
+            if (now != was)
+                fatal("FTLC_CACHE_VERIFY: the cached code of '%s' differs from its code generated now", f.name.c_str());
+        }
+        out.cached = {std::move(key), {}, it->second};
+        return;
+    }
+    out = FuncCode();
+    ++c->misses;
+    generate(&f, m, out, opts);
+    out.cached = {std::move(key), encode_code(out, refs), {}};
+}
+
+}
+
 FuncMemo* func_memo = nullptr;
-void FuncMemo::init() {}
-bool Executable::memo(IR::Function&, int) { return false; }
+
+void FuncMemo::init() {
+    record.clear(), image = verify = false;
+    disk.clear();
+    if (const char* d = std::getenv("FTLC_OPTMEMO"); d && *d)
+        disk = String(d) + "/" + String(FTLC_SRC_DIGEST).substr(0, 16) + "/";
+    if (const char* r = std::getenv("FTLC_RTMEMO_RECORD"); r && *r) {
+        record = r;
+        write_file_atomically(record + "/digest", FTLC_SRC_DIGEST, true);
+    }
+    const char* v = std::getenv("FTLC_RTMEMO_VERIFY");
+    verify = v && *v && std::strcmp(v, "0") != 0;
+    image = rtmemo_count && std::strcmp(rtmemo_digest, FTLC_SRC_DIGEST) == 0;
+}
+
+bool Executable::memo(IR::Function& f, int level) {
+    FuncMemo* fm = func_memo;
+    FuncCodeCache* cc = func_code_cache;
+    if (level <= 0) cc = nullptr;
+    bool disk = fm && !fm->disk.empty(), all = disk || cc;
+    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols || (!f.c_runtime && !all)
+        || f.profiled || !f.local_consts.empty() || f.naked_asm || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
+        return false;
+    if (f.is_runtime && !f.user_body
+        && (f.name == "setjmp" || f.name == "sigsetjmp" || f.name == "longjmp" || f.name == "__ftl_host_entry"
+            || f.name == "__ftl_sig_tramp" || f.name == "memcpy" || f.name == "memset" || f.name == "memmove"
+            || f.name == "__ftl_vdso_call" || f.name == "__ftl_fnptr_raw" || f.name == "__ftl_clone"
+            || f.name == "__ftl_spawn_clone"))
+        return false;
+    u64 name = memo_name(f, level);
+    if (!all && fm->record.empty() && !std::binary_search(rtmemo_names, rtmemo_names + rtmemo_name_count, name))
+        return false;
+    const Module& m = *m_;
+    auto* p = new MemoPending;
+    p->name = name;
+    auto make_key = [&](bool exact) {
+        p->refs = CodeRefs();
+        Hash128 code = code_key(f, m, opts_, "", p->refs, true, exact);
+        static thread_local KeyWords h;
+        h.w.clear();
+        h.field("ftlc a64 function memo 1").add_u64(code.lo).add_u64(code.hi);
+        key_u64(h, u64(level) | u64(sanitize.checks) << 8 | u64(sanitize.abort) << 40);
+        key_u64(h, u64(sanitize.trap) | u64(signed_wrap) << 1 | u64(rounding_math) << 2 | u64(profiling) << 3
+                       | u64(m.main == &f) << 5 | u64(f.reachable) << 6 | u64(sanitize.cxx20_shift) << 7
+                       | u64(plain_char_signed) << 8 | u64(f.o0_vector) << 9);
+        key_u64(h, u64(m.exc_flag >= 0));
+        key_global(h, m, m.exc_flag, true, &p->refs);
+        if (exact) {
+            key_callee_facts(h, f);
+            key_u64(h, u64(f.may_rem) | u64(f.constant_p) << 1 | u64(f.no_popcnt) << 2 | u64(f.float_selects) << 3
+                           | u64(m.gnu_vectors) << 4 | u64(f.align) << 8);
+        }
+        bool trig = false, trig2 = false;
+        for (Function* c : p->refs.callees.list) {
+            if (c->undefined) return false;
+            key_callee_facts(h, *c);
+            trig |= c->is_runtime && (c->name == "sinf" || c->name == "cosf");
+            trig2 |= c->is_runtime && (c->name == "sin" || c->name == "cos");
+        }
+        for (i32 g : p->refs.globals.list) {
+            const Global& x = m.globals[g];
+            auto at = [](const Vec<u8>& v, i32 k) { return usize(k) < v.size() ? u64(v[k]) : 2; };
+            key_global(h, m, g, x.readonly || at(m.written_globals, g) != 1, &p->refs);
+            key_u64(h, u64(x.readonly) | u64(x.lazy_guard) << 1 | at(m.written_globals, g) << 8
+                           | at(m.address_taken_globals, g) << 16);
+            for (const Global::Reloc& r : x.relocs)
+                if (r.global_index >= 0)
+                    key_global(h, m, r.global_index, false, &p->refs), key_u64(h, at(m.written_globals, r.global_index));
+                else if (r.string_index >= 0) h.field(m.strings[r.string_index]);
+        }
+        if (exact) key_reached_globals(h, m, p->refs);
+        usize at = 0;
+        auto runtime_calls = [&](bool mem, Hasher with) {
+            for (const Function* g : s_->memo_calls) {
+                int t = g->name == "__ftl_sincosf2" ? trig : g->name == "__ftl_sincos2" ? trig2 : -1;
+                if (exact ? !mem && t != 0 : level > 0 && (t >= 0 ? t && !mem : g->name != "__ftl_fd_write" && mem))
+                    h.field(g->name).add_u64(u64(g->user_body) | u64(g->params.size()) << 1);
+            }
+            return with.add(StringView(reinterpret_cast<const char*>(h.w.data() + at), (h.w.size() - at) * 8)).finish();
+        };
+        p->key = runtime_calls(false, Hasher()), at = h.w.size();
+        p->key_mem = !exact && level > 0 ? runtime_calls(true, Hasher().add_u64(p->key.lo).add_u64(p->key.hi)) : p->key;
+        p->mem.clear();
+        for (const Function* g : s_->memo_calls)
+            if (!exact && level > 0 && (g->name == "memset" || g->name == "memmove"))
+                p->mem.push_back(const_cast<Function*>(g));
+        if (exact) p->stored_key = {};
+        return true;
+    };
+    if (!make_key(!f.c_runtime)) return delete p, false;
+    for (Hash128 k : {p->key, p->key_mem}) {
+        const RtMemoEntry* end = rtmemo_entries + rtmemo_count;
+        const RtMemoEntry* e = std::lower_bound(rtmemo_entries, end, k, [](const RtMemoEntry& x, Hash128 k) {
+            return x.hi != k.hi ? x.hi < k.hi : x.lo < k.lo;
+        });
+        if (fm->image && e != end && e->lo == k.lo && e->hi == k.hi) {
+            StringView bytes(rtmemo_bytes + e->at, e->size);
+            auto* out = new FuncCode;
+            CodeRefs mem = k == p->key_mem && !p->mem.empty() ? memo_refs_mem(*p) : CodeRefs();
+            if (!decode_code(bytes, k == p->key_mem && !p->mem.empty() ? mem : p->refs, *out)) {
+                delete out;
+            } else if (!fm->verify) {
+                ++fm->hits;
+                out->code_hash = std::hash<StringView>{}(
+                    {reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
+                f.code = out;
+                delete p;
+                return true;
+            } else {
+                delete out;
+                p->stored = bytes, p->stored_key = k;
+                break;
+            }
+        }
+        if (level <= 0 || p->key_mem == p->key) break;
+    }
+    if (all && f.c_runtime && !make_key(true)) return delete p, false;
+    if (disk) {
+        p->owned = read_memo_file(fm->disk + p->key.hex());
+        auto* out = p->owned.empty() ? nullptr : new FuncCode;
+        if (out && !decode_code(p->owned, p->refs, *out)) {
+            delete out;
+        } else if (out && !fm->verify) {
+            ++fm->hits;
+            out->code_hash = std::hash<StringView>{}(
+                {reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
+            f.code = out;
+            delete p;
+            return true;
+        } else if (out) {
+            delete out;
+            p->stored = p->owned;
+        }
+    }
+    if (cc && p->stored.empty()) {
+        Hash128 k = Hasher().add(cc->salt).add_u64(p->key.lo).add_u64(p->key.hi).finish();
+        p->pack_key.assign(16, '\0');
+        std::memcpy(p->pack_key.data(), &k.lo, 8);
+        std::memcpy(p->pack_key.data() + 8, &k.hi, 8);
+        auto it = cc->old.find(p->pack_key);
+        auto* out = it == cc->old.end() ? nullptr : new FuncCode;
+        if (out && !decode_code(it->second, p->refs, *out)) {
+            delete out;
+        } else if (out && !cc->verify) {
+            ++cc->hits;
+            out->code_hash = std::hash<StringView>{}(
+                {reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
+            out->cached = {std::move(p->pack_key), {}, it->second};
+            f.code = out;
+            delete p;
+            return true;
+        } else if (out) {
+            ++cc->hits;
+            delete out;
+            p->stored = it->second, p->from_pack = true;
+        }
+    }
+    if (!all && fm->record.empty() && p->stored.empty()) return delete p, false;
+    f.memo = p;
+    return false;
+}
 
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
+    FuncCode& out = *code;
     f.code = code;
-    generate(&f, *m_, *code, opts_);
+    auto* p = static_cast<MemoPending*>(f.memo);
+    if (p && !p->pack_key.empty()) {
+        ++func_code_cache->misses;
+        generate(&f, *m_, out, opts_);
+        bool keep = f.local_consts.empty() && !f.asm_impossible_at;
+        out.cached = {std::move(p->pack_key), keep ? encode_code(out, p->refs) : String(), {}};
+    } else {
+        code_of(f, *m_, opts_, out);
+    }
+    if (p) memo_done(f, *p, out), delete p, f.memo = nullptr;
+    if (!opts_.debug && !opts_.symbols)
+        out.code_hash = std::hash<StringView>{}({reinterpret_cast<const char*>(out.a.code.data()), out.a.code.size()});
+}
+
+bool Executable::take_copy(IR::Function& dup, const IR::Function& rep) {
+    const auto* r = static_cast<const FuncCode*>(rep.code);
+    if (!r) return false;
+    auto* c = new FuncCode;
+    c->a = r->a, c->data = r->data, c->calls = r->calls, c->code_hash = r->code_hash;
+    dup.code = c;
+    return true;
+}
+
+bool Executable::same_code(const IR::Function& a, const IR::Function& b) {
+    const FuncCode &x = *static_cast<const FuncCode*>(a.code), &y = *static_cast<const FuncCode*>(b.code);
+    auto df = [](const DataFix& r) { return std::tuple(r.at, r.index, r.addend, r.is_string, r.kind); };
+    auto cf = [](const CallFix& c) { return std::tuple(c.at, c.target); };
+    auto bytes = [](const FuncCode& c) {
+        return StringView(reinterpret_cast<const char*>(c.a.code.data()), c.a.code.size());
+    };
+    return bytes(x) == bytes(y) && x.code_hash == y.code_hash
+        && std::ranges::equal(x.data, y.data, {}, df, df) && std::ranges::equal(x.calls, y.calls, {}, cf, cf);
 }
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
@@ -2770,6 +3444,7 @@ void Executable::write(const char* path) {
         m.funcs[k]->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
+        if (func_code_cache && !fc.cached.key.empty()) func_code_cache->fresh.push_back(std::move(fc.cached));
     }
     link.code = text.data(), link.code_size = text.size();
     write_executable(path, link, m);
