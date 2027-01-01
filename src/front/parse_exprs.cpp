@@ -902,11 +902,15 @@ Expr* Parser::finish_cond(Expr* c, Expr* a, Expr* b, const CondSyntax& syntax) {
         && a->ty->kind != TypeKind::Void && b->ty->kind != TypeKind::Void) {
         if (a->ty->is_class() && b->ty->is_class())
             instantiate_conversion(a->ty, b->ty), instantiate_conversion(b->ty, a->ty);
-        if ((soft_depth > 0 || !in_runtime()) && a->ty->is_class() && b->ty->is_class() && arm_converts_to_class(a, b->ty)
-            && arm_converts_to_class(b, a->ty))
+        bool a_is_base = a->ty->is_class() && b->ty->is_class() && is_base_of(a->ty, b->ty, nullptr);
+        bool b_is_base = a->ty->is_class() && b->ty->is_class() && is_base_of(b->ty, a->ty, nullptr);
+        bool rel_ab = a_is_base || b_is_base;
+        if ((soft_depth > 0 || !in_runtime()) && a->ty->is_class() && b->ty->is_class() && !rel_ab
+            && arm_converts_to_class(a, b->ty) && arm_converts_to_class(b, a->ty))
             fatal(c->loc, "operands to '?:' convert to each other's types '{}' and '{}'", Types::display(a->ty),
                   Types::display(b->ty));
-        for (Type* ct : {a->ty, b->ty}) {
+        Type* cands[2] = {b_is_base ? b->ty : a->ty, b_is_base ? a->ty : b->ty};
+        for (Type* ct : cands) {
             if (!ct->is_class() || !arm_converts_to_class(ct == a->ty ? b : a, ct)) continue;
             Var* tv = prvalue_temp(ct, c->loc);
             Vec<Expr*> aa{a}, ba{b};

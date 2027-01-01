@@ -75,7 +75,8 @@ class path {
   path() noexcept {}
   path(const __str& s, format = auto_format) : __s(s) {}
   template <class Tr, class A> path(const basic_string<char, Tr, A>& s, format = auto_format) : __s(s.data(), s.size()) {}
-  path(const char* s, format = auto_format) : __s(s) {}
+  path(const char* s) : __s(s) {}
+  path(const char* s, format) : __s(s) {}
   template <class S> requires is_same_v<S, string_view> path(const S& s, format = auto_format) : __s(s.data(), s.size()) {}
   template <class C, class Tr>
   requires(!is_same_v<basic_string_view<C, Tr>, string_view> && (is_same_v<C, char> || __ftl_wide_char<C>))

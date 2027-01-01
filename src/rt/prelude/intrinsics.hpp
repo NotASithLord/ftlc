@@ -1963,6 +1963,7 @@ inline uint64x2_t vmovq_n_u64(__ftl_neon_u64_t x) { return vdupq_n_u64(x); }
 #define __FTL_N1(name, R, A, w) inline R name(A a) { R r; __builtin_ftl_vop(__FTL_A64_V1(w), &r, &a, &a); return r; }
 #define __FTL_N2(name, R, A, B, w) inline R name(A a, B b) { R r; __builtin_ftl_vop(__FTL_A64_V2(w), &r, &a, &b); return r; }
 #define __FTL_N3(name, R, A, B, C, w) inline R name(A a, B b, C c) { R r; __builtin_ftl_vop3(__FTL_A64_V3(w), &r, &a, &b, &c); return r; }
+#define __FTL_N2_IO(name, R, A, B, w) inline R name(A a, B b) { R r; __builtin_ftl_vop(__FTL_A64_V2_IO(w), &r, &a, &b); return r; }
 
 // Floating-point NEON (F32x4 and F64x2)
 __FTL_N2(vaddq_f32, float32x4_t, float32x4_t, float32x4_t, 0x4E20D400u)
@@ -2101,6 +2102,11 @@ __FTL_N2(vqtbl1q_u8, uint8x16_t, uint8x16_t, uint8x16_t, 0x4E000000u)
 __FTL_N1(vcntq_u8, uint8x16_t, uint8x16_t, 0x4E205800u)
 __FTL_N1(vrev64q_u8, uint8x16_t, uint8x16_t, 0x4E200800u)
 __FTL_N1(vrev32q_u8, uint8x16_t, uint8x16_t, 0x6E200800u)
+// ARMv8 Crypto Extension SHA-256 intrinsics (verified via GNU as + objdump)
+__FTL_N3(vsha256hq_u32, uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t, 0x5E004000u)
+__FTL_N3(vsha256h2q_u32, uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t, 0x5E005000u)
+__FTL_N2_IO(vsha256su0q_u32, uint32x4_t, uint32x4_t, uint32x4_t, 0x5E282800u)
+__FTL_N3(vsha256su1q_u32, uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t, 0x5E006000u)
 __FTL_N1(vrev16q_u8, uint8x16_t, uint8x16_t, 0x4E201800u)
 __FTL_N3(vdotq_s32, int32x4_t, int32x4_t, int8x16_t, int8x16_t, 0x4E809400u)
 __FTL_N3(vdotq_u32, uint32x4_t, uint32x4_t, uint8x16_t, uint8x16_t, 0x6E809400u)

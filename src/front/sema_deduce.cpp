@@ -446,10 +446,10 @@ struct Deduction {
         Vec<TArg> args;
         for (Type* q : t->params) {
             if (!q || q->kind == TypeKind::Void || is_arg_pack(q)) return t;
-            args.push_back({q});
+            args.push_back(is_value(q) ? elem_targ(q) : TArg{q});
         }
         for (usize i = args.size(); i < td->params.size(); ++i)
-            if (!td->params[i].is_type || td->params[i].is_pack || !td->params[i].dflt_pos) return t;
+            if (td->params[i].is_pack || td->params[i].is_template || !td->params[i].dflt_pos) return t;
         bool sv = exchange(ps.in_pattern_, true);
         args = ps.template_args(td, std::move(args));
         Type* r = ps.instantiate_class(td, std::move(args));

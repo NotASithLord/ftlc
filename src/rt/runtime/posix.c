@@ -664,7 +664,11 @@ struct ucred { int pid; unsigned int uid; unsigned int gid; };
 struct ifaddrs {
   struct ifaddrs* ifa_next; char* ifa_name; unsigned int ifa_flags; struct sockaddr* ifa_addr;
   struct sockaddr* ifa_netmask;
-  union { struct sockaddr *ifa_broadaddr, *ifa_dstaddr, *ifa_ifu; };
+  union {
+    union { struct sockaddr* ifu_broadaddr; struct sockaddr* ifu_dstaddr; } ifa_ifu;
+    struct sockaddr* ifa_broadaddr;
+    struct sockaddr* ifa_dstaddr;
+  };
   void* ifa_data;
 };
 int getifaddrs(struct ifaddrs** out) { *out = 0; errno = 38; return -1; }
