@@ -32,7 +32,7 @@ inline void evict_runs(const String& run_dir, const String& keep) {
         String p = run_dir + "/" + e->d_name;
         struct stat st;
         if (p != keep && lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-            exes.push_back({p, st.st_mtim.tv_sec, st.st_mtim.tv_nsec});
+            exes.push_back({p, FTL_ST_MTIM(st).tv_sec, FTL_ST_MTIM(st).tv_nsec});
     }
     closedir(d);
     if (exes.size() < usize(max)) return;

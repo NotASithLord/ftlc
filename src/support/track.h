@@ -18,10 +18,18 @@ struct Entry {
     String value;
 };
 
+#if defined(__APPLE__) && !defined(__FTLC__)
+#define FTL_ST_MTIM(st) ((st).st_mtimespec)
+#define FTL_ST_CTIM(st) ((st).st_ctimespec)
+#else
+#define FTL_ST_MTIM(st) ((st).st_mtim)
+#define FTL_ST_CTIM(st) ((st).st_ctim)
+#endif
+
 inline String stat_sig(const struct stat& st, bool settled) {
     if (!S_ISREG(st.st_mode)) return "";
-    i64 m = i64(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    i64 c = i64(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec;
+    i64 m = i64(FTL_ST_MTIM(st).tv_sec) * 1000000000 + FTL_ST_MTIM(st).tv_nsec;
+    i64 c = i64(FTL_ST_CTIM(st).tv_sec) * 1000000000 + FTL_ST_CTIM(st).tv_nsec;
     if (settled) {
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);

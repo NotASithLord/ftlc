@@ -17,7 +17,9 @@ void __ftl_ssp_init(void) {
   }
 #endif
   __stack_chk_guard = c;
+#if !defined(__APPLE__)
   ((unsigned long*)__ftl_tls_info[2])[5] = c;
+#endif
 }
 long __ftl_futex_wait(volatile void* a, int v);
 long __ftl_futex_wait_ns(volatile void* a, int v, long ns);
