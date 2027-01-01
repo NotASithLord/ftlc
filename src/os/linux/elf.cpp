@@ -267,13 +267,19 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
 usize text_start(const LinkImage& img) {
 #endif
 #if FTLC_CUDA
-static usize most_headers(const LinkImage& img) { return (img.pie ? 8 : 4) + 3 * glibc_bridge; }
+static usize most_headers(const LinkImage& img) {
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
+    return (img.pie ? 8 : 4) + 3 * glibc_bridge + 2 * has_prop;
+}
 static usize text_behind(const LinkImage& img, usize headers) {
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
     usize align = max<usize>(img.code_align, 16);
 #else
-    usize align = max<usize>(img.code_align, 16), headers = (img.pie ? 8 : 4) + 3 * glibc_bridge;
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
+    usize align = max<usize>(img.code_align, 16), headers = (img.pie ? 8 : 4) + 3 * glibc_bridge + 2 * has_prop;
 #endif
-    return target_os_windows ? page : (64 + headers * 56 + align - 1) & ~(align - 1);
+    usize hdr_end = 64 + headers * 56 + (has_prop ? 32 : 0);
+    return target_os_windows ? page : (hdr_end + align - 1) & ~(align - 1);
 }
 #if FTLC_CUDA
 usize text_start(const LinkImage& img) { return text_behind(img, most_headers(img)); }
@@ -286,10 +292,16 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const Global* last = nullptr;
     for (const Global& g : m.globals)
         if (g.last) last = &g;
-    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro + (last != nullptr));
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
+    const bool fallback_relro = !target_os_windows && img.pie && !need.relro;
+    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro + fallback_relro + 2 * has_prop + (last != nullptr));
+    const usize note_off = 64 + usize(headers) * 56;
     usize text_off = last ? text_behind(img, most_headers(img) + 1) : text_start(img);
 #else
-    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro);
+    const bool has_prop = !target_os_windows && (img.a64_bti || img.a64_pac);
+    const bool fallback_relro = !target_os_windows && img.pie && !need.relro;
+    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro + fallback_relro + 2 * has_prop);
+    const usize note_off = 64 + usize(headers) * 56;
     usize text_off = text_start(img);
 #endif
     usize text_end = text_off + img.code_size;
@@ -337,6 +349,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
     for (u8 part : {Ro, Relro, Data}) {
         if (part == Relro) {
+            if (fallback_relro && ro.empty()) ro.resize(16, 0);
 #if FTLC_CUDA
             relro_off = (ro_off + ro.size() + lent.size() + 15) & ~usize(15);
             relro_addr = next_segment(ro_addr + ro.size() + lent.size(), relro_off);
@@ -654,8 +667,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     std::memcpy(out.data(), ident, 16);
     put(16, u16(img.pie ? 3 : 2), u16{arch_info.elf_machine}, u32{1}, u64{image_base + text_off + img.entry}, u64{64});
     put(52, u16{64}, u16{56}, headers);
-    constexpr u32 pt_load = 1, pt_dynamic = 2, pt_phdr = 6, pt_gnu_stack = 0x6474e551, pt_gnu_relro = 0x6474e552,
-                  pf_x = 1, pf_w = 2, pf_r = 4;
+    constexpr u32 pt_load = 1, pt_dynamic = 2, pt_note = 4, pt_phdr = 6, pt_gnu_stack = 0x6474e551,
+                  pt_gnu_relro = 0x6474e552, pt_gnu_property = 0x6474e553, pf_x = 1, pf_w = 2, pf_r = 4;
     usize ph = 64;
     auto segment = [&](u32 type, u32 flags, u64 off, u64 addr, u64 file_size, u64 mem_size, u64 align) {
         put(ph, type, flags, off, addr, addr, file_size, mem_size, align);
@@ -674,11 +687,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     if (dynamic_size)
         segment(pt_dynamic, pf_r | pf_w, data_off + (dynamic_addr - data_addr), dynamic_addr, dynamic_size, dynamic_size, 8);
     if (!relro.empty()) segment(pt_gnu_relro, pf_r, relro_off, relro_addr, relro.size(), relro.size(), 1);
+    else if (fallback_relro) segment(pt_gnu_relro, pf_r, ro_off, ro_addr, ro.size(), ro.size(), 1);
 #if FTLC_CUDA
     const usize last_header = ph;
     if (last) ph += 56;
 #endif
     segment(pt_gnu_stack, pf_r | pf_w, 0, 0, 0, 0, 16);
+    if (has_prop) {
+        u32 feat = (img.a64_bti ? 1u : 0u) | (img.a64_pac ? 2u : 0u);
+        put(note_off, u32{4}, u32{16}, u32{5}, u32{0x00554E47}, u32{0xc0000000}, u32{4}, feat, u32{0});
+        segment(pt_note, pf_r, note_off, image_base + note_off, 32, 32, 8);
+        segment(pt_gnu_property, pf_r, note_off, image_base + note_off, 32, 32, 8);
+    }
 #if FTLC_CUDA
     append_symbols(out, tail, data_off + data.size(), img, m,
                    {image_base, text_off, data_off, data.size(), max<usize>(bss, data.size()), data_addr, ro_off,

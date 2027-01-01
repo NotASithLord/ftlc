@@ -146,9 +146,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     friend class FuncAlloc<FuncGen>;
 
    public:
-    FuncGen(Function& f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool long_branches, bool short_tests)
-        : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(optimized), long_(long_branches), tests_(short_tests),
-          bare_(optimized && !keep_fp) {}
+    FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& opts, bool keep_fp, bool long_branches, bool short_tests)
+        : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(opts.optimize), long_(long_branches), tests_(short_tests),
+          bare_(opts.optimize && !keep_fp), pac_ret_(opts.a64_pac), bti_(opts.a64_bti),
+          ssp_level_(opts.stack_protector), ssp_fail_(opts.stack_chk_fail) {}
 
     bool out_of_range = false;
 
@@ -184,6 +185,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
     A64Asm& a_;
     bool optimized_, long_, tests_;
     bool bare_;
+    bool pac_ret_ = false, bti_ = false;
+    int ssp_level_ = 0;
+    Function* ssp_fail_ = nullptr;
+    bool ssp_ = false;
+    i64 canary_off_ = 0;
+    Vec<u8> jt_target_;
     Vec<Fold> skip_;
     usize at_ = 0;
     Vec<bool> post_, page_only_;
@@ -638,9 +645,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 : r && r->op == Op::Ret && r->ops.size() > 1 ? TailMiss::Other : TailMiss::WorkAfter);
         }
     }
+    bool wants_canary() const {
+        if (!ssp_level_ || !ssp_fail_ || f_.name == "__ftl_ssp_init" || f_.name == "__stack_chk_fail") return false;
+        if constexpr (target_os_macos) {
+            if (f_.is_runtime && (f_.name == target_start_hook || f_.name == "__ftl_host_thread"
+                                  || f_.name == "__ftl_host_signal"))
+                return false;
+        }
+        if (ssp_level_ == 3) return true;
+        for (const Inst* i : f_.blocks[0]->insts)
+            if (i->op == Op::Alloca && (ssp_level_ == 2 || (i->imm >= 8 && i->align() <= 1))) return true;
+        return false;
+    }
     void frame_facts() {
         if (facts_) return;
         facts_ = true;
+        ssp_ = wants_canary();
+        if (ssp_) needs_fp_ = true, bare_ = false;
         bool alloca = false;
         for (Inst* i : insts_of(f_)) {
             if (i->dead) continue;
@@ -660,7 +681,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool needs_record() const { return !bare_ && (needs_fp_ || lr_temp_ || align_ > 16); }
     bool stack_params() { return frame_facts(), stack_params_ != 0; }
     bool frame_can_move() { return frame_facts(), has_call_ && wrappable(); }
-    bool wrappable() const { return opt_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
+    bool wrappable() const { return opt_ && !ssp_ && !pac_ret_ && !bti_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
     bool reads_frame(const Inst* i) const {
         return any_of(i->ops, [&](const Inst* o) {
             return o->op == Op::Alloca || (o != i && reads_operands(skip_[o->id]) && reads_frame(o));
@@ -2214,16 +2235,34 @@ class FuncGen : public FuncAlloc<FuncGen> {
         out_area = (out_area + 15) & ~u64{15};
         u64 rec = record_ ? 16 : 0;
         u64 base = align_ > 16 ? out_area : out_area + rec + saved, off = 0;
-        for (Inst* i : insts_of(f_)) {
-            if (i->dead || i->op != Op::Alloca) continue;
-            u64 al = max<u64>(i->align(), 8);
-            off = (off + al - 1) & ~(al - 1);
-            alloca_off_[i->id] = i64(base + off);
-            off += max<u64>(u64(i->imm), 1);
+        if (ssp_) {
+            // Spills below allocas, stack canary immediately above allocas.
+            off = (off + slot_ - 1) & ~u64(slot_ - 1);
+            spill_off_ = i64(base + off);
+            off += u64(slot_ * n_spills_);
+            for (Inst* i : insts_of(f_)) {
+                if (i->dead || i->op != Op::Alloca) continue;
+                u64 al = max<u64>(i->align(), 8);
+                off = (off + al - 1) & ~(al - 1);
+                alloca_off_[i->id] = i64(base + off);
+                off += max<u64>(u64(i->imm), 1);
+            }
+            off = (off + 7) & ~u64{7};
+            canary_off_ = i64(base + off);
+            off += 8;
+        } else {
+            for (Inst* i : insts_of(f_)) {
+                if (i->dead || i->op != Op::Alloca) continue;
+                u64 al = max<u64>(i->align(), 8);
+                off = (off + al - 1) & ~(al - 1);
+                alloca_off_[i->id] = i64(base + off);
+                off += max<u64>(u64(i->imm), 1);
+            }
+            off = (off + slot_ - 1) & ~u64(slot_ - 1);
+            spill_off_ = i64(base + off);
+            off += u64(slot_ * n_spills_);
         }
-        off = (off + slot_ - 1) & ~u64(slot_ - 1);
-        spill_off_ = i64(base + off);
-        u64 locals = (off + u64(slot_ * n_spills_) + 15) & ~u64{15};
+        u64 locals = (off + 15) & ~u64{15};
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
@@ -2262,6 +2301,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return !lower_ && !saved_.empty() && upper_ <= (saved_[0].b != no_pair ? 504 : 255);
     }
     bool saves_near_sp() const { return lower_ + 16 * saved_.size() <= 504; }
+    void load_canary(u32 dst) {
+        if constexpr (target_os_macos) {
+            auto g = find(mod_.globals, "__stack_chk_guard", &Global::name);
+            if (g == mod_.globals.end())
+                fatal("internal: a64: stack protector enabled without __stack_chk_guard in {}", codegen_fn);
+            i32 idx = i32(g - mod_.globals.begin());
+            out_.data.push_back({u32(a_.pos()), idx, 0, false, RelocKind::A64AdrPage21});
+            a_.ins(0x90000000u | dst);
+            out_.data.push_back({u32(a_.pos()), idx, 0, false, RelocKind::A64Lo12});
+            a_.ins(ldst_uimm(3, 1, false, dst, dst, 0));
+        } else {
+            a_.ins(mrs_tpidr(dst));
+            a_.ins(ldst_uimm(3, 1, false, dst, dst, 40));
+        }
+    }
     void prologue() {
         if (!frame_) return;
         if (!record_) {
@@ -2279,6 +2333,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             save_regs(false, SP, 0);
             return sp_down(lower_);
         }
+        if (pac_ret_) a_.ins(paciasp());
         if (upper_ <= 504) {
             a_.ins(ldstp(false, false, 3, FP, LR, SP, -i32(upper_)));
         } else {
@@ -2292,6 +2347,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(mov_sp(S1, SP));
             a_.ins(logic_imm(Logic::And, 1, S1, S1, u32(bitmask_imm(~(u64{align_} - 1), 1))));
             a_.ins(mov_sp(SP, S1));
+        }
+        if (ssp_) {
+            load_canary(S1);
+            mem_access(3, 0, false, S1, SP, canary_off_);
         }
     }
     void epilogue(bool ret_too = true) {
@@ -2310,6 +2369,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 add_off(SP, SP, upper_);
             }
         } else if (framed_) {
+            if (ssp_) {
+                mem_access(3, 1, false, S0, SP, canary_off_);
+                load_canary(S1);
+                a_.ins(cmp_reg(1, S0, S1));
+                a_.ins(b_cond(EQ, 8));
+                out_.calls.push_back({u32(a_.pos()), ssp_fail_});
+                a_.ins(bl(0));
+            }
             if (lower_) a_.ins(mov_sp(SP, FP));
             save_regs(true, FP, 16);
             if (upper_ <= 504) {
@@ -2318,6 +2385,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 a_.ins(ldstp(true, false, 1, FP, LR, SP, 16));
                 add_off(SP, SP, upper_ - 16);
             }
+            if (pac_ret_) a_.ins(autiasp());
         }
         if (ret_too) a_.ins(ret());
     }
@@ -3920,7 +3988,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::ClearCache: clear_cache(); break;
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
             case AsmOp::ThreadPtr: target_os_macos ? thread_ptr(X0, S1) : a_.ins(mrs_tpidr(X0)); break;
-            case AsmOp::ReturnAddr: a_.ins(ldst_uimm(3, 1, false, X0, FP, 8)); break;
+            case AsmOp::ReturnAddr:
+                a_.ins(ldst_uimm(3, 1, false, X0, FP, 8));
+                if (pac_ret_ && record_) {
+                    a_.ins(mov_reg(1, S1, LR));
+                    a_.ins(mov_reg(1, LR, X0));
+                    a_.ins(xpaclri());
+                    a_.ins(mov_reg(1, X0, LR));
+                    a_.ins(mov_reg(1, LR, S1));
+                }
+                break;
             case AsmOp::AtomicNand: {
                 usize loop = a_.pos();
                 a_.ins(ldaxr(size, X0, 1));
@@ -4898,9 +4975,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
 
     void emit() {
+        if (bti_) a_.ins(bti_c());
         if (!wrap_) prologue();
         entry_moves();
         find_forwarders();
+        if (bti_) {
+            jt_target_.assign(f_.blocks.size(), 0);
+            for (const Block* b : f_.blocks)
+                if (const Inst* t = b->terminator(); t && t->op == Op::Switch) {
+                    JumpTargets jt = jump_targets(f_, t);
+                    for (Block* x : jt.targets) jt_target_[fwd_[x->id]->id] = 1;
+                }
+        }
         before_.assign(1, 0);
         for (const Block* b : f_.blocks) before_.push_back(before_.back() + b->insts.size() + 2);
         block_pos_.assign(f_.blocks.size(), 0);
@@ -4911,6 +4997,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (forwards(b)) continue;
             lse_held_ = false;
             block_pos_[b->id] = block_start_ = a_.pos();
+            if (bti_ && jt_target_[b->id]) a_.ins(bti_jc());
             enter_flags(b);
             last_.at = SIZE_MAX;
             code_ = {}, copied_ = false;
@@ -5182,16 +5269,18 @@ void emit_memset(A64Asm& a) {
     a.ins(ret());
 }
 
-bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
+bool emit_handwritten(Function* f, const Module& m, FuncCode& out, bool bti) {
     if (!f->is_runtime || f->user_body) return false;
     A64Asm& a = out.a;
     const String& n = f->name;
     if (n == "setjmp") {
+        if (bti) a.ins(bti_c());
         a.ins(ldst_uimm(3, 0, false, ZR, 0, 176));
         emit_setjmp_body(a);
         return true;
     }
     if (n == "sigsetjmp") {
+        if (bti) a.ins(bti_c());
         a.ins(sxtw(T0, 1));
         a.ins(ldst_uimm(3, 0, false, T0, 0, 176));
         usize at = a.pos();
@@ -5217,6 +5306,7 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "longjmp") {
+        if (bti) a.ins(bti_c());
         for (u32 k = 0; k < 10; k += 2) a.ins(ldstp(true, false, 2, 19 + k, 20 + k, 0, i32(8 * k)));
         a.ins(ldstp(true, false, 2, FP, LR, 0, 80));
         a.ins(ldst_uimm(3, 1, false, T0, 0, 96));
@@ -5232,16 +5322,23 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         if (!find_function(m, "__ftl_host_signal")
             || (threads && (!find_function(m, "__ftl_host_thread") || !find_function(m, "__ftl_thread_main"))))
             fatal("internal: a64: the optimizer dropped a function __ftl_host_entry calls");
+        if (bti) a.ins(bti_c());
         a.ins(cmp_imm(1, X0, 0));
-        a.ins(adr(X0, 4 * 4));
-        a.ins(adr(1, 8 * 4));
+        usize adr1 = a.pos();
+        a.ins(adr(X0, 0));
+        usize adr2 = a.pos();
+        a.ins(adr(1, 0));
         a.ins(csel(1, X0, X0, 1, EQ));
         a.ins(ret());
+        usize sig_ent = a.pos();
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         emit_call(out, find_function(m, "__ftl_host_signal"));
         a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
         a.ins(ret());
+        usize thr_ent = a.pos();
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         a.ins(mov_reg(1, 19, X0));
@@ -5249,42 +5346,58 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         a.ins(mov_reg(1, X0, 19));
         emit_call(out, find_function(m, "__ftl_thread_main"));
         a.ins(brk0());
+        a.set(adr1, adr(X0, i64(sig_ent) - i64(adr1)));
+        a.set(adr2, adr(1, i64(thr_ent) - i64(adr2)));
         return true;
     }
     if (n == "__ftl_sig_tramp" && !target_os_macos) {
+        if (bti) a.ins(bti_c());
         a.ins(mov_reg(1, T0, X0));
-        a.ins(adr(X0, 4 * 4));
+        usize adr_sig = a.pos();
+        a.ins(adr(X0, 0));
         usize at = a.pos();
         a.ins(cbz(1, T0, 0));
-        a.ins(add_imm(1, X0, X0, 5 * 4));
+        usize adr_ret = a.pos();
+        a.ins(adr(X0, 0));
         a.set(at, cbz(1, T0, i64(a.pos()) - i64(at)));
         a.ins(ret());
+        usize sig_ent = a.pos();
+        if (bti) a.ins(bti_c());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
         emit_call(out, find_function(m, "__ftl_sig_dispatch"));
         a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
         a.ins(ret());
+        usize ret_ent = a.pos();
+        if (bti) a.ins(bti_c());
         a.ins(movz(1, X8, 139));
         a.ins(svc0());
         a.ins(brk0());
+        a.set(adr_sig, adr(X0, i64(sig_ent) - i64(adr_sig)));
+        a.set(adr_ret, adr(X0, i64(ret_ent) - i64(adr_ret)));
         return true;
     }
     if (f->params.size() == 3 && (n == "memcpy" || n == "memset" || n == "memmove")) {
+        if (bti) a.ins(bti_c());
         if (n == "memset") emit_memset(a);
         else emit_block_copy(a, n == "memmove");
         return true;
     }
     if (n == "__ftl_vdso_call") {
-        a.ins(br(2));
+        if (bti) a.ins(bti_c());
+        a.ins(mov_reg(1, S1, 2));
+        a.ins(br(S1));
         return true;
     }
     if (n == "__ftl_fnptr_raw") {
+        if (bti) a.ins(bti_c());
         for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
                       0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
             a.ins(w);
         return true;
     }
     if (n == "__ftl_fnptr_raw_wide") {
+        if (bti) a.ins(bti_c());
         for (u32 w : {0xF140401Fu, 0x54000323u, 0xA9BF7BFDu, 0x910003FDu, 0xD10103FFu, 0xAA0003F0u, 0xA941ABA9u, 0xA9002BE9u,
                       0xA942ABA9u, 0xA9012BE9u, 0xA943ABA9u, 0xA9022BE9u, 0xF94027A9u, 0xF9001BE9u, 0xAA0103E0u, 0xAA0203E1u,
                       0xAA0303E2u, 0xAA0403E3u, 0xAA0503E4u, 0xAA0603E5u, 0xAA0703E6u, 0xF9400BA7u, 0xD63F0200u, 0x910003BFu,
@@ -5321,6 +5434,7 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (!target_os_macos && (n == "__ftl_clone" || n == "__ftl_spawn_clone")) {
+        if (bti) a.ins(bti_c());
         a.ins(mov_reg(1, T0, 5));
         a.ins(mov_reg(1, T1, 3));
         a.ins(mov_reg(1, 3, 4));
@@ -5340,11 +5454,11 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     return false;
 }
 
-void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp) {
+void generate(Function* f, const Module& m, FuncCode& out, const CodegenOptions& opts, bool keep_fp) {
     codegen_fn = f->name.c_str();
     if (auto at = text_after.find(f); at != text_after.end()) code_after = at->second;
     else code_after = adr_reach;
-    if (emit_handwritten(f, m, out)) return;
+    if (emit_handwritten(f, m, out, opts.a64_bti)) return;
     if (f->naked_asm)
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
@@ -5355,7 +5469,7 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
                 return;
             }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0);
+        FuncGen g(*f, m, out, opts, keep_fp, attempt == 2, attempt == 0);
         g.run();
         if (!g.out_of_range) return;
         out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();
@@ -5436,6 +5550,7 @@ void Executable::begin(IR::Module& m) {
     pie_output = target_os_macos || opts_.pie;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
+    if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     tls_bound = 64;
     for (const IR::Global& g : m.globals)
         if (g.tls) tls_bound += u64{g.size} + g.align;
@@ -5579,7 +5694,7 @@ static RegMask clobbers(const IR::Function& f, const FuncCode& c) {
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
     f.code = code;
-    generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
+    generate(&f, *m_, *code, opts_, target_os_macos || opts_.debug || opts_.frame_pointer);
     code->clobbers = bottom_up ? clobbers(f, *code) : all_clobbers;
 }
 
@@ -5611,6 +5726,8 @@ void Executable::write(const char* path) {
     link.debug = opts_.debug, link.input = opts_.input, link.cxx = opts_.cxx;
     link.symbols = opts_.symbols;
     link.pie = opts_.pie;
+    link.a64_pac = opts_.a64_pac;
+    link.a64_bti = opts_.a64_bti;
     Vec<u32> text = std::move(s_->entry.a.code);
     auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
         for (const DataFix& d : data) {

@@ -235,6 +235,8 @@ struct LinkFlags {
     bool common = false;
     bool frame_pointer = false;
     bool pie = false;
+    bool a64_pac = false;
+    bool a64_bti = false;
 };
 
 #if FTLC_CUDA
@@ -1094,7 +1096,16 @@ Options parse_args(int argc, char** argv) {
         } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
-            if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64) {
+                String v = a.substr(20);
+                if (v == "none") o.link.a64_pac = false, o.link.a64_bti = false;
+                else if (v == "standard") o.link.a64_pac = true, o.link.a64_bti = true;
+                else if (v == "bti") o.link.a64_pac = false, o.link.a64_bti = true;
+                else if (v == "pac-ret" || v.starts_with("pac-ret+")) o.link.a64_pac = true, o.link.a64_bti = false;
+                else if (!contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            } else {
+                if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
+            }
         } else if (a == "-dumpmachine" || a == "-dumpversion" || a == "-dumpfullversion") {
             if (a == "-dumpmachine") std::puts(target_triple().c_str());
             else std::puts(a == "-dumpversion" ? "16" : "16.2.0");
@@ -1499,6 +1510,11 @@ Options parse_args(int argc, char** argv) {
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
+    if (o.link.hardened && Ftl::arch_info.arch == Ftl::Arch::A64) {
+        o.link.a64_pac = true;
+        o.link.a64_bti = true;
+        if (Ftl::target_can_pie) o.link.pie = true;
+    }
     o.explicit_static = !static_flag.empty();
     if (o.link.pie) o.explicit_pie = pie_flag;
     if (o.link.glibc_bridge && o.link.pie)
@@ -4084,6 +4100,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
+    co.a64_pac = opt.link.a64_pac;
+    co.a64_bti = opt.link.a64_bti;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);

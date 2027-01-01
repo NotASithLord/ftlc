@@ -1591,7 +1591,7 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         Var* pv = new_temp(ptr(v->ty), loc);
         Expr* seq = assign(var_ref(pv, loc), addr_of(v));
         seq = comma(seq, compound_assign(ExprKind::Sub, vec_size(deref(var_ref(pv, loc), loc)), int_lit(1, int_type), loc));
-        Expr* last = index(deref(var_ref(pv, loc), loc), vec_size(deref(var_ref(pv, loc), loc)), loc);
+        Expr* last = deref(binary(ExprKind::Add, vec_data(deref(var_ref(pv, loc), loc)), vec_size(deref(var_ref(pv, loc), loc)), loc), loc);
         return cast(comma(seq, destroy_any(last)), void_type);
     }
     if (name == "clear" && cxx() && elem_needs_dtor(et))

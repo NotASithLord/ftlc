@@ -191,6 +191,12 @@ inline u32 ldopal(LdOp op, u32 size, u32 rs, u32 rt, u32 rn) {
 inline u32 svc0() { return 0xD4000001u; }
 inline u32 nop() { return 0xD503201Fu; }
 inline u32 yield() { return 0xD503203Fu; }
+inline u32 xpaclri() { return 0xD50320FFu; }
+inline u32 paciasp() { return 0xD503233Fu; }
+inline u32 autiasp() { return 0xD50323BFu; }
+inline u32 bti_c() { return 0xD503245Fu; }
+inline u32 bti_j() { return 0xD503249Fu; }
+inline u32 bti_jc() { return 0xD50324DFu; }
 inline u32 dmb_ish() { return 0xD5033BBFu; }
 inline u32 dsb_ish() { return 0xD5033B9Fu; }
 inline u32 isb() { return 0xD5033FDFu; }
