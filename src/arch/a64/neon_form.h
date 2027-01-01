@@ -23,6 +23,7 @@ struct NeonForm {
 [[nodiscard]] constexpr u32 neon_permute(u32 size, u32 opc) { return 0x4E000800u | size << 22 | opc << 12; }
 
 [[nodiscard]] constexpr NeonForm neon_form(i64 enc) {
+    if (u64(enc) & (1ULL << 60)) return {};
     using F = NeonForm;
     if ((enc & vop_neon) == vop_neon) {
         u32 u = enc >> 7 & 1, size = enc >> 5 & 3, opc = enc & 31, kind = enc >> vop_map_shift & 3;
